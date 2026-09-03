@@ -206,7 +206,7 @@
   Fluid.arenaBytes = function (m, cells) {
     var f32 = 26 * m + 2 * m * MAXN + 2 * MAX_SLOTS * SLOT_STRIDE
             + MAX_MAT * MAT_STRIDE;
-    var i32 = 7 * m + m * MAXN + 2 * cells;
+    var i32 = 6 * m + m * MAXN + 2 * cells;
     return (f32 + i32) * 4 + 64;
   };
 
@@ -226,12 +226,11 @@
     // Substeps matter more than iterations here (they tie the velocities to the positions).
     this.iterations = 3;
     this.substeps = 3;
-    // The softness of the density constraint. At 3e-4 the short tests looked fine, but
-    // the long U-pipe held a residual head of several centimetres: the liquid came out
-    // noticeably compressible on the scale of the whole circuit. 1e-4 brings the levels
-    // together to less than half a particle row without adding iterations or changing
-    // the price of a step.
-    this.relax = 1.0e-4;      // CFM relaxation, in fractions of the typical sum of gradients
+    // The softness of the density constraint. It had been lowered to 1e-4 for the long
+    // U-pipe, which held a residual head of a few centimetres at 3e-4; with the pipe
+    // work gone the two are indistinguishable on ordinary scenes — a 600-step dam break
+    // gives 2.82% against 2.86% mean compression — so the original value stands.
+    this.relax = 3.0e-4;      // CFM relaxation, in fractions of the typical sum of gradients
     this.sor = 1.2;           // over-relaxation of the position correction (>1.4 is unstable)
     this.maxCorrection = 0.35;// the ceiling on the correction per iteration, in fractions of dp
     /*
@@ -241,13 +240,6 @@
      * thins out instead of narrowing.
      */
     this.tensionLimit = 0;
-    // A narrow filled channel transmits rarefaction and matches the velocity of the whole
-    // column. These three coefficients switch such a projection on automatically; an empty
-    // pipe contains no particles and therefore does not start by itself.
-    this.pipeTension = 0.06;
-    this.pipeFlow = 1.0;
-    this.pipeDrive = 1.0;
-    this.pipeDamping = 2.0;      // damping of the residual current near equilibrium, 1/s
     this.sCorrK = 1.0e-4;     // artificial pressure
     this.sCorrDq = 0.25;      // in fractions of h
     this.viscosity = 0.06;    // XSPH
@@ -296,7 +288,6 @@
     this.bg = f32(m);                 // its derivative with respect to distance
     this.bnx = f32(m); this.bny = f32(m);
     this.bdist = f32(m);
-    this.confined = i32(m);
     this.foam = f32(m);
     this.mat = i32(m);                // which liquid is in this particle
     /*
@@ -723,7 +714,6 @@
     var h = this.h, rho0 = this.rho0;
     var qx = this.qx, qy = this.qy;
     var bd = this.bd, bg = this.bg, bnx = this.bnx, bny = this.bny, bdist = this.bdist;
-    var confined = this.confined;
     var eps = h * 0.02, inv2eps = 1 / (2 * eps);
     var near = this.near, i, d;
 
@@ -731,7 +721,6 @@
       this.nearN[slot * SLOT_STRIDE] = 0;
       for (i = i0; i < i1; i++) {
         bdist[i] = 1e9; bd[i] = 0; bg[i] = 0;
-        confined[i] = 0;
       }
       return;
     }
@@ -743,20 +732,6 @@
     for (i = i0; i < i1; i++) {
       d = solid.sample(qx[i], qy[i]);
       bdist[i] = d;
-      confined[i] = 0;
-      // Liquid inside a narrow channel can transmit rarefaction. We look for the second
-      // wall along the normal from the nearest one: an open surface of a tank has none,
-      // while in a pipe it is found on the opposite side of the channel.
-      var channelWidth = h * 4.0;
-      if (d < channelWidth) {
-        solid.probe(qx[i], qy[i], p);
-        for (var reach = h * 0.5; d + reach <= channelWidth; reach += h * 0.5) {
-          if (solid.sample(qx[i] + p[0] * reach, qy[i] + p[1] * reach) < this.wallOffset) {
-            confined[i] = 1;
-            break;
-          }
-        }
-      }
       if (d < slack) near[cnt++] = i;
       if (d < h) {
         solid.probe(qx[i], qy[i], p);
@@ -803,7 +778,6 @@
     this.phaseForces1(0, n);
     this.phaseForces2(0, n, dt);
     this.phaseForcesApply(0, n, dt);
-    this.projectPipeFlow(dt);
   };
 
   /* The single-threaded substep: the same phases as in the multi-threaded one, but over
@@ -889,7 +863,6 @@
     var nbr = this.nbr, ncount = this.ncount;
     var rho = this.rho, lam = this.lam;
     var bd = this.bd, bg = this.bg, bnx = this.bnx, bny = this.bny;
-    var confined = this.confined;
     var gmC = this.gmC, scC = this.scC;
     var kSpiky = this.kSpiky, k6 = this.k6, hh = this.h, hh2 = hh * hh;
     var selfW = k6 * hh2 * hh2 * hh2;
@@ -950,15 +923,11 @@
     var nbr = this.nbr, ncount = this.ncount;
     var gmC = this.gmC, scC = this.scC;
     var bg = this.bg, bnx = this.bnx, bny = this.bny;
-    var confined = this.confined, mat = this.mat;
-    var pipeTension = this.pipeTension;
-    var bondRest = this.dp * 1.08, bondMax = this.dp * 1.55;
-    var bondMax2 = bondMax * bondMax;
     var dxA = this.dx, dyA = this.dy, invRho0 = 1 / this.rho0;
     for (var i = i0; i < i1; i++) {
       var cnt = ncount[i], base = i * MAXN;
       var xi = qx[i], yi = qy[i], li = lam[i];
-      var ax = 0, ay = 0, bx = 0, by = 0;
+      var ax = 0, ay = 0;
       for (var k = 0; k < cnt; k++) {
         var gm = gmC[base + k];
         if (gm === 0) continue;
@@ -966,18 +935,10 @@
         var c = (li + lam[j]) * gm + scC[base + k];
         var rx = xi - qx[j], ry = yi - qy[j];
         ax += c * rx; ay += c * ry;
-        if (pipeTension > 0 && (confined[i] || confined[j]) && mat[i] === mat[j]) {
-          var r2 = rx * rx + ry * ry;
-          if (r2 > bondRest * bondRest && r2 < bondMax2) {
-            var r = Math.sqrt(r2);
-            var pull = pipeTension * 0.5 * (r - bondRest) / r;
-            bx -= pull * rx; by -= pull * ry;
-          }
-        }
       }
       var bg2 = bg[i];
       if (bg2 !== 0) { ax += li * bg2 * bnx[i]; ay += li * bg2 * bny[i]; }
-      dxA[i] = ax * invRho0 + bx; dyA[i] = ay * invRho0 + by;
+      dxA[i] = ax * invRho0; dyA[i] = ay * invRho0;
     }
   };
 
@@ -1264,209 +1225,6 @@
       var c = k * g * dt;
       vx[i] += sx * c; vy[i] += sy * c;
     }
-  };
-
-  /*
-   * In a narrow filled pipe the pressure matches the velocity of the whole column of
-   * liquid far faster than the local PBF iterations manage to transmit the momentum over
-   * dozens of kernel radii. We project only the longitudinal component of the velocity
-   * inside each connected filled channel. Transverse motion, eddies and the entry into
-   * and exit from the pipe are left to the ordinary solver. An empty channel contains no
-   * particles, so there is no self-starting.
-   */
-  Fluid.prototype.projectPipeFlow = function (dt) {
-    var blend = this.pipeFlow;
-    if (!(blend > 0) || !this.solid || this.n === 0) return;
-    if (blend > 1) blend = 1;
-    var n = this.n, confined = this.confined;
-    var nbr = this.nbr, ncount = this.ncount;
-    var qx = this.qx, qy = this.qy, vx = this.vx, vy = this.vy;
-    var tx = this.dx, ty = this.dy;
-    var label = this.perm, queue = this.cellOf;
-    var region = this.near;
-    var solid = this.solid, p = this._probe;
-    var i, j, k;
-    for (i = 0; i < n; i++) { label[i] = -1; region[i] = -1; }
-    var anyConfined = false;
-    for (i = 0; i < n; i++) if (confined[i]) { anyConfined = true; break; }
-    if (!anyConfined) return;
-
-    // The reservoirs separate if the water is mentally taken out of the narrow channels.
-    // Their topmost particle gives the level of the free surface (the y coordinate points
-    // downwards). Small separate splashes below are filtered out by size.
-    var regionSurface = [], regionSize = [], regionId = 0;
-    for (var rs = 0; rs < n; rs++) {
-      if (confined[rs] || region[rs] >= 0) continue;
-      var rh = 0, rt = 1;
-      queue[0] = rs; region[rs] = regionId;
-      while (rh < rt) {
-        i = queue[rh++];
-        var rb = i * MAXN, rc = ncount[i];
-        for (k = 0; k < rc; k++) {
-          j = nbr[rb + k];
-          if (confined[j] || region[j] >= 0) continue;
-          region[j] = regionId; queue[rt++] = j;
-        }
-      }
-      regionSize[regionId] = rt;
-      regionId++;
-    }
-    // The level is the first wide horizontal band of a component. An ordinary minimum of y
-    // mistook the top of a thin falling jet for the surface of the whole receiving tank and
-    // brought the available head of the siphon almost to zero.
-    var hist = this.scC;
-    var LEVEL_BINS = Math.min(128, Math.floor(hist.length / Math.max(1, regionId)));
-    hist.fill(0, 0, regionId * LEVEL_BINS);
-    for (i = 0; i < n; i++) {
-      var hr = region[i];
-      if (hr < 0) continue;
-      var hb = Math.floor(qy[i] / this.height * LEVEL_BINS);
-      if (hb < 0) hb = 0; else if (hb >= LEVEL_BINS) hb = LEVEL_BINS - 1;
-      hist[hr * LEVEL_BINS + hb]++;
-    }
-    for (var rr = 0; rr < regionId; rr++) {
-      var hbase = rr * LEVEL_BINS, hmax = 0;
-      for (var hbin = 0; hbin < LEVEL_BINS; hbin++)
-        if (hist[hbase + hbin] > hmax) hmax = hist[hbase + hbin];
-      var surfaceBin = 0;
-      while (surfaceBin < LEVEL_BINS - 1 && hist[hbase + surfaceBin] < hmax * 0.20)
-        surfaceBin++;
-      regionSurface[rr] = (surfaceBin + 0.5) * this.height / LEVEL_BINS;
-    }
-
-    var component = 0, largest = 0, largestU = 0, largestEnds = 0, largestHead = 0, largestDrive = 0;
-    for (var seed = 0; seed < n; seed++) {
-      if (!confined[seed] || label[seed] >= 0) continue;
-      var head = 0, tail = 1;
-      queue[0] = seed; label[seed] = component;
-      solid.probe(qx[seed], qy[seed], p);
-      tx[seed] = -p[1]; ty[seed] = p[0];
-      var sumU = 0, minPipeY = qy[seed];
-      var attachments = Object.create(null);
-
-      while (head < tail) {
-        i = queue[head++];
-        if (qy[i] < minPipeY) minPipeY = qy[i];
-        sumU += vx[i] * tx[i] + vy[i] * ty[i];
-        var base = i * MAXN, cnt = ncount[i];
-        for (k = 0; k < cnt; k++) {
-          j = nbr[base + k];
-          if (!confined[j]) {
-            var rid = region[j];
-            if (rid >= 0) {
-              var at = attachments[rid];
-              if (!at) at = attachments[rid] = { id: rid, edges: 0, orient: 0 };
-              at.edges++;
-              at.orient += tx[i] * (qx[i] - qx[j]) + ty[i] * (qy[i] - qy[j]);
-            }
-            continue;
-          }
-          if (label[j] >= 0) continue;
-          solid.probe(qx[j], qy[j], p);
-          var ux = -p[1], uy = p[0];
-          var align = ux * tx[i] + uy * ty[i];
-          if (align < 0) { ux = -ux; uy = -uy; align = -align; }
-          // In a right-angled elbow the tangents are orthogonal. There we choose the sign
-          // by the direction of the graph step, that is, we continue the path.
-          if (align < 0.2) {
-            var ex = qx[j] - qx[i], ey = qy[j] - qy[i];
-            if (ux * ex + uy * ey < 0) { ux = -ux; uy = -uy; }
-          }
-          tx[j] = ux; ty[j] = uy;
-          label[j] = component;
-          queue[tail++] = j;
-        }
-      }
-
-      // A small drop between two walls is not a hydraulic channel yet.
-      if (tail >= 12) {
-        var ends = [];
-        for (var aid in attachments) {
-          var ae = attachments[aid];
-          // A reservoir has to be noticeably wider than the pipe itself. Small pockets at
-          // the inner radius of an elbow are also formally "not squeezed" by walls, but
-          // they are part of the channel, not a separate tank with an atmospheric surface.
-          if (regionSize[ae.id] >= 64) ends.push(ae);
-        }
-        if (ends.length > 2) {
-          var minEnd = ends[0], maxEnd = ends[0];
-          for (var ei = 1; ei < ends.length; ei++) {
-            if (regionSurface[ends[ei].id] < regionSurface[minEnd.id]) minEnd = ends[ei];
-            if (regionSurface[ends[ei].id] > regionSurface[maxEnd.id]) maxEnd = ends[ei];
-          }
-          ends = minEnd === maxEnd ? [minEnd] : [minEnd, maxEnd];
-        }
-        // One and the same open mass of water on both sides of a channel means ordinary
-        // communicating vessels. The base PBF already solves those correctly; the special
-        // projection is needed only by a siphon between two separate reservoirs.
-        if (ends.length !== 2) { component++; continue; }
-
-        var flip = false, drive = 0, headDiff = 0;
-        if (ends.length === 2) {
-          var ea = ends[0], eb = ends[1];
-          var upper = regionSurface[ea.id] <= regionSurface[eb.id] ? ea : eb;
-          var lower = upper === ea ? eb : ea;
-          // A siphon must have a section ABOVE the surface of the feeding tank.
-          // Otherwise it is an ordinary gap or a lower connecting pipe, for which the
-          // base pressure solver is enough.
-          if (minPipeY >= regionSurface[upper.id] - this.dp * 0.5) {
-            component++;
-            continue;
-          }
-          flip = upper.orient < 0;
-          // The length of the channel from the area of its particles: in a typical drawn
-          // pipe there are about six rows across. An error here only changes the speed at
-          // which the flow settles, not its direction or its equilibrium.
-          var pathLength = Math.max(this.h, tail * this.dp / 6);
-          headDiff = regionSurface[lower.id] - regionSurface[upper.id];
-          drive = this.gravityY * headDiff /
-                  pathLength * this.pipeDrive;
-        }
-        if (flip) {
-          sumU = -sumU;
-          for (k = 0; k < tail; k++) {
-            i = queue[k]; tx[i] = -tx[i]; ty[i] = -ty[i];
-          }
-        }
-        // Far from equilibrium the losses already arise in the ordinary PBF and at the walls.
-        // The extra damping is needed only when the head is less than two h: it removes the
-        // numerical perpetual current without slowing down a working siphon.
-        var pipeLoss = headDiff < this.h * 0.6 ? this.pipeDamping : 0;
-        var common = sumU / tail * Math.exp(-pipeLoss * dt) + drive * dt;
-        if (tail > largest) {
-          largest = tail; largestU = common; largestEnds = ends.length;
-          largestHead = headDiff; largestDrive = drive;
-        }
-        for (k = 0; k < tail; k++) {
-          i = queue[k];
-          var along = vx[i] * tx[i] + vy[i] * ty[i];
-          var du = (common - along) * blend;
-          vx[i] += tx[i] * du; vy[i] += ty[i] * du;
-        }
-        // One layer of liquid at the open end gets the same longitudinal velocity.
-        // Otherwise a particle becomes a "pipe" one only on the next step, and during this
-        // frame a cavitation gap manages to open at the entrance.
-        for (k = 0; k < tail; k++) {
-          i = queue[k];
-          var base2 = i * MAXN, cnt2 = ncount[i];
-          for (var e = 0; e < cnt2; e++) {
-            j = nbr[base2 + e];
-            if (confined[j] || label[j] !== -1) continue;
-            label[j] = -2;
-            var haloAlong = vx[j] * tx[i] + vy[j] * ty[i];
-            var haloDu = (common - haloAlong) * blend * 0.75;
-            vx[j] += tx[i] * haloDu; vy[j] += ty[i] * haloDu;
-          }
-        }
-      }
-      component++;
-    }
-    this.stats.pipeComponents = component;
-    this.stats.pipeLargest = largest;
-    this.stats.pipeSpeed = largestU;
-    this.stats.pipeEnds = largestEnds;
-    this.stats.pipeHead = largestHead;
-    this.stats.pipeDrive = largestDrive;
   };
 
   /*

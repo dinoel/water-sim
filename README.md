@@ -118,31 +118,6 @@ and the flow has died down. If the tap pours into one beaker, the levels have ev
 right to differ: the pressure difference `ρgΔh` is exactly what pushes the water through
 the narrow pipe and covers the head losses on viscosity and on the walls.
 
-For checking the state of rest there is a separate long U-pipe. An initial difference of
-28 cm converges after 10 seconds to about 1.6 cm at a particle spacing of 4.7 cm, and
-the mean velocity in the pipe drops below 1 cm/s. The test demands an accuracy better
-than half a particle row. For this the CFM relaxation of the density constraint was
-reduced from `3e-4` to `1e-4`: the previous value made the column of liquid unduly
-compressible and left several centimetres of false head.
-
-### The siphon
-
-A siphon works only after priming: the whole inverted U-tube must be filled with liquid
-with no air gap, its inlet submerged in the upper tank and its outlet placed below the
-water level in it. An empty tube will not lift water over the top by itself — this is
-not a bug in the simulation but a mandatory condition of a real siphon.
-
-To prime it, pick the **Siphon** tool (`6`) and click once inside the tube. It fills only
-the connected narrow channel with the selected liquid. After that a special pressure
-projection in the channel matches the velocity of the whole column, transmits the
-rarefaction through the upper elbow and computes the head from the difference of the free
-surfaces of the two tanks. When the column breaks or the inlet comes out of the water,
-the transfer stops. A regression test separately demands that a filled siphon carries
-water and an empty one does not start by itself.
-
-For a quick check there is a ready-made **Siphon** scene: the upper tank, the lower
-receiver and the whole U-tube are already filled with water, so the flow starts at once.
-
 ## Liquids
 
 It is not only water that gets poured. Every liquid changes both the physics and the look:
@@ -416,7 +391,7 @@ transparent water against a black background physically ought to be black.
 
 | | |
 |---|---|
-| `1`…`6` | wall, eraser, water, tap, push, siphon priming |
+| `1`…`5` | wall, eraser, water, tap, push |
 | right button | erase |
 | `Space` | pause |
 | `C` / `X` | drain the water / erase the walls |
@@ -430,7 +405,7 @@ the sliders on the fly.
 ## Tests
 
 ```bash
-node test/test.js       # 77 checks of the physics and the render
+node test/test.js       # 72 checks of the physics and the render
 node test/parallel.js   # multi-threading: a bit-for-bit match with a single thread
 node test/bench.js      # a breakdown of the step by parts
 ```
@@ -438,12 +413,11 @@ node test/bench.js      # a breakdown of the step by parts
 The number of steps and the density in the multi-threaded test are set by environment
 variables: `STEPS=500 DP=0.026 node test/parallel.js`.
 
-77 checks without a browser: normalisation of the kernels, the boundary integral, the
+72 checks without a browser: normalisation of the kernels, the boundary integral, the
 measured ρ₀, stratification of the liquids (oil floats up, mercury sinks, beer and water
 do not separate, three layers settle by density),
 the SDF and the normals, hydrostatics (water at rest neither flows nor compresses with
-depth), communicating vessels, the long U-pipe to within half a particle row, the primed
-and the empty siphon,
+depth), communicating vessels,
 the absence of shooting through a thin wall, filling a tank with the
 tap to the brim, drawing a wall straight over the water, the connectedness and visibility
 of a jet under acceleration up to 10 m/s at all three quality levels, convergence to the

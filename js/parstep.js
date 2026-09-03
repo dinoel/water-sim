@@ -39,7 +39,7 @@
   /* --- the parameters the main thread passes to the workers every step --- */
   var PARAMS = [
     'gravityX', 'gravityY', 'iterations', 'substeps', 'relax', 'sor',
-    'maxCorrection', 'tensionLimit', 'pipeTension', 'pipeFlow', 'pipeDrive', 'pipeDamping', 'sCorrK',
+    'maxCorrection', 'tensionLimit', 'sCorrK',
     'viscosity', 'vorticity',
     'cohesion', 'curvature', 'adhesion', 'friction', 'foamRate',
     'maxSpeed', 'drag', 'buoyancy', 'ambientG', 'wetClimb'
@@ -245,8 +245,6 @@
     f.phaseForces2(i0, i1, dt);
     barrier(ctrl, nT);            // the forces read v of others, and applying writes it
     f.phaseForcesApply(i0, i1, dt);
-    barrier(ctrl, nT);
-    if (id === 0) f.projectPipeFlow(dt);
     barrier(ctrl, nT);
 
     if (times) {

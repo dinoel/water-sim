@@ -40,7 +40,6 @@
     maxLive: 26000, throttled: false,
     pool: null, threads: 1, parReason: null, snap: null, timeView: null,
     diffuseView: null, view: null,
-    pendingPrime: null,
     physMs: 8, renderMs: 4, fps: 60, steps: 1,
     render: {
       tankDepth: 2.4, absorb: 1.0, scatter: 1.0, refract: 22, height: 1.6,
@@ -203,43 +202,8 @@
     // The dam: a partition, with water poured on the left
     dam: function (s) {
       s.paintRect(3.05, 0.9, 3.25, 4.2, 1);
-    },
-
-    // A ready-made siphon: an upper tank, a lower receiver and a narrow U-tube.
-    // The liquid is added separately after the SDF is rebuilt, so that the tube
-    // loads already primed and starts pumping the water right away.
-    siphon: function (s) {
-      s.paintRect(0.40, 1.00, 2.70, 3.82, 1);
-      s.paintRect(0.65, 0.80, 2.45, 3.55, 0);
-
-      s.paintRect(5.00, 3.00, 7.60, 4.45, 1);
-      s.paintRect(5.25, 2.80, 7.35, 4.20, 0);
-
-      s.paintRect(1.15, 0.35, 1.85, 2.90, 1);
-      s.paintRect(1.15, 0.35, 6.20, 1.00, 1);
-      s.paintRect(5.50, 0.35, 6.20, 3.75, 1);
-      s.paintRect(1.35, 0.55, 1.65, 2.96, 0);
-      s.paintRect(1.35, 0.55, 6.00, 0.80, 0);
-      s.paintRect(5.70, 0.55, 6.00, 3.82, 0);
     }
   };
-
-  function fillSiphonScene() {
-    var f = app.fluid, dp = f.dp, dy = dp * Math.sqrt(3) * 0.5;
-    var row = 0;
-    for (var y = 0.5 + dp * 0.5; y < 4.2; y += dy, row++) {
-      var off = row % 2 ? dp * 0.5 : 0;
-      for (var x = 0.45 + dp * 0.5 + off; x < 7.55; x += dp) {
-        var source = x > 0.65 && x < 2.45 && y > 1.55 && y < 3.55;
-        var receiver = x > 5.25 && x < 7.35 && y > 3.92 && y < 4.20;
-        var tube = (x > 1.35 && x < 1.65 && y > 0.55 && y < 2.96) ||
-          (x > 1.35 && x < 6.00 && y > 0.55 && y < 0.80) ||
-          (x > 5.70 && x < 6.00 && y > 0.55 && y < 3.82);
-        if ((source || receiver || tube) && f.solid.sample(x, y) > f.wallOffset)
-          f.add(x, y, 0, 0, 0);
-      }
-    }
-  }
 
   function loadScene(name, withWater) {
     pendingPour = null;
@@ -250,7 +214,6 @@
     if (app.renderer.ok) app.renderer.uploadSdf(app.solid);
     if (withWater) {
       if (name === 'dam') app.fluid.fillRect(0.2, 1.35, 2.95, 4.4, 0.02);
-      else if (name === 'siphon') fillSiphonScene();
       else app.fluid.fillRect(0.3, 3.3, WORLD_W - 0.3, 4.4, 0.02);
     }
     if (!app.pool || !app.pool.busy) snapshot();
@@ -277,7 +240,6 @@
     mouse.x = mouse.px = w.x; mouse.y = mouse.py = w.y;
     mouse.down = true; mouse.button = e.button; mouse.moved = true;
     if (app.tool === 'tap') { app.emitter.x = w.x; app.emitter.y = w.y; }
-    else if (app.tool === 'prime' && e.button === 0) app.pendingPrime = { x: w.x, y: w.y };
     else if (app.tool === 'water' && e.button === 0)
       pendingPour = { x: w.x, y: w.y, r: app.brush / PX_PER_M, mat: app.material };
     e.preventDefault();
@@ -302,7 +264,6 @@
     else if (k === '3') setTool('water');
     else if (k === '4') setTool('tap');
     else if (k === '5') setTool('push');
-    else if (k === '6') setTool('prime');
     else if (k === ' ') { app.paused = !app.paused; syncUI(); e.preventDefault(); }
     else if (k === 'c') { app.fluid.clear(); app.diffuse.clear(); }
     else if (k === 'x') { loadScene('empty', false); }
@@ -375,78 +336,6 @@
         f.add(x, y, 0, 0.3, mat);
       }
     }
-  }
-
-  /*
-   * Priming the siphon. Along the hexagonal lattice we walk the connected part of the
-   * narrow channel in which the point really lies between two walls, and fill it with
-   * the selected liquid. The wide open tanks do not fall into the walk, so a single
-   * click does not flood the whole scene.
-   */
-  function primeSiphon(cx, cy) {
-    var f = app.fluid, s = app.solid, dp = f.dp;
-    var dy = dp * Math.sqrt(3) / 2;
-    var nx = Math.ceil(WORLD_W / dp) + 2, ny = Math.ceil(WORLD_H / dy) + 2;
-    var total = nx * ny, seen = new Uint8Array(total), queue = new Int32Array(total);
-    var probe = [0, 0], maxWidth = f.h * 4.0;
-
-    function point(row, col) {
-      return [(col + 0.5 + (row & 1) * 0.5) * dp, (row + 0.5) * dy];
-    }
-    function narrow(x, y) {
-      if (x <= 0 || x >= WORLD_W || y <= 0 || y >= WORLD_H) return false;
-      var d = s.sample(x, y);
-      if (d < f.wallOffset || d >= maxWidth) return false;
-      s.probe(x, y, probe);
-      for (var reach = f.h * 0.5; d + reach <= maxWidth; reach += f.h * 0.5)
-        if (s.sample(x + probe[0] * reach, y + probe[1] * reach) < f.wallOffset) return true;
-      return false;
-    }
-
-    // The nearest narrow node, but only within a small radius of the click.
-    var row0 = Math.round(cy / dy - 0.5), col0 = Math.round(cx / dp - 0.5 - (row0 & 1) * 0.5);
-    var start = -1, best = f.h * f.h * 6.25;
-    for (var rr = Math.max(0, row0 - 4); rr <= Math.min(ny - 1, row0 + 4); rr++) {
-      for (var cc = Math.max(0, col0 - 4); cc <= Math.min(nx - 1, col0 + 4); cc++) {
-        var pp = point(rr, cc), ddx = pp[0] - cx, ddy = pp[1] - cy;
-        var d2 = ddx * ddx + ddy * ddy;
-        if (d2 < best && narrow(pp[0], pp[1])) { best = d2; start = rr * nx + cc; }
-      }
-    }
-    if (start < 0) {
-      note('Click inside the narrow tube of the siphon');
-      return;
-    }
-
-    var head = 0, tail = 1; queue[0] = start; seen[start] = 1;
-    var dirs = [[-1, -1], [-1, 0], [-1, 1], [0, -1], [0, 1],
-                [1, -1], [1, 0], [1, 1]];
-    while (head < tail) {
-      var id = queue[head++], row = Math.floor(id / nx), col = id - row * nx;
-      var pa = point(row, col);
-      for (var di = 0; di < dirs.length; di++) {
-        var nr = row + dirs[di][0], nc = col + dirs[di][1];
-        if (nr < 0 || nr >= ny || nc < 0 || nc >= nx) continue;
-        var ni = nr * nx + nc;
-        if (seen[ni]) continue;
-        var pb = point(nr, nc);
-        if (!narrow(pb[0], pb[1])) continue;
-        if (s.sample((pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5) < f.wallOffset) continue;
-        seen[ni] = 1; queue[tail++] = ni;
-      }
-    }
-
-    var added = 0;
-    for (var qi = 0; qi < tail && f.n < app.maxLive; qi++) {
-      var qid = queue[qi], qr = Math.floor(qid / nx), qc = qid - qr * nx;
-      var q = point(qr, qc);
-      if (f.hasParticleNear(q[0], q[1], dp * 0.82)) continue;
-      f.add(q[0], q[1], 0, 0, app.material); added++;
-    }
-    if (added) {
-      app.diffuse.clear();
-      note('The siphon is primed: ' + added + ' particles added');
-    } else note('This tube is already full');
   }
 
   /* ------------------------------------------------------------------ */
@@ -535,10 +424,6 @@
       if (killed) app.diffuse.clear();
       if (app.renderer.ok) app.renderer.uploadSdf(app.solid);
       wallDirty = false;
-    }
-    if (app.pendingPrime) {
-      primeSiphon(app.pendingPrime.x, app.pendingPrime.y);
-      app.pendingPrime = null;
     }
     if (pendingPour) {
       pourWater(pendingPour.x, pendingPour.y, pendingPour.r, pendingPour.mat);
@@ -750,12 +635,6 @@
       curCtx.lineWidth = 2;
       curCtx.beginPath(); curCtx.arc(x, y, 12, 0, 6.284); curCtx.stroke();
       curCtx.beginPath(); curCtx.moveTo(x, y + 12); curCtx.lineTo(x, y + 34); curCtx.stroke();
-    } else if (app.tool === 'prime') {
-      curCtx.strokeStyle = 'rgba(110,225,255,0.95)';
-      curCtx.lineWidth = 2;
-      curCtx.beginPath(); curCtx.arc(x, y, 10, 0, 6.284); curCtx.stroke();
-      curCtx.beginPath(); curCtx.moveTo(x - 14, y); curCtx.lineTo(x + 14, y);
-      curCtx.moveTo(x, y - 14); curCtx.lineTo(x, y + 14); curCtx.stroke();
     } else {
       var r = app.brush * (app.tool === 'push' ? 1.6 : 1);
       curCtx.strokeStyle = app.tool === 'wall' ? 'rgba(255,190,120,0.85)'
