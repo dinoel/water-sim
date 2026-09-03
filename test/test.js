@@ -288,6 +288,69 @@ console.log('\n[a wall drawn over poured water]');
   ok('nobody was left inside the wall', inside === 0, inside + ' pcs');
 })();
 
+/* ---------- 10b. pouring twice between two steps -------------------- */
+console.log('\n[the pour tool is idempotent within a frame]');
+(function () {
+  /*
+   * The pour tool asks hasParticleNear before filling a lattice node, and it can run
+   * more than once between two physics steps — the loop pours on every frame, and a
+   * frame does not always carry a step. The neighbour grid is only rebuilt by a step,
+   * so the second pour used to be blind to what the first had just added and stacked a
+   * second particle on the very same node. Coincident particles are an infinite
+   * density and the next projection threw them apart: pouring exploded upwards instead
+   * of falling. Two pours between steps must therefore add exactly what one adds.
+   */
+  var W = 8, H = 4.5, cell = 0.025, dp = 0.045;
+  function pourRun(poursPerStep) {
+    var s = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
+    s.addBorder(3);
+    s.rebuild();
+    var f = new WS.Fluid({ width: W, height: H, spacing: dp, maxParticles: 20000, solid: s });
+    f.fillRect(0.3, 3.2, 7.7, 4.4, 0);
+    for (var t = 0; t < 60; t++) f.step(1 / 60);
+    var dy = dp * Math.sqrt(3) / 2, peak = 0;
+    for (var frame = 0; frame < 40; frame++) {
+      for (var k = 0; k < poursPerStep; k++) {
+        var cx = 4.0, cy = 1.2, r = 0.28;
+        for (var row = Math.floor((cy - r) / dy) - 1; row <= Math.ceil((cy + r) / dy) + 1; row++) {
+          var y = (row + 0.5) * dy, yy = y - cy;
+          if (Math.abs(yy) > r) continue;
+          var half = Math.sqrt(Math.max(0, r * r - yy * yy));
+          var off = (row & 1) ? dp * 0.5 : 0;
+          for (var col = Math.ceil((cx - half - off) / dp - 0.5);
+                   col <= Math.floor((cx + half - off) / dp - 0.5); col++) {
+            var x = (col + 0.5) * dp + off;
+            if (s.sample(x, y) < f.wallOffset) continue;
+            if (f.hasParticleNear(x, y, dp * 0.95)) continue;
+            f.add(x, y, 0, 0.3, 0);
+          }
+        }
+      }
+      f.step(1 / 60);
+      var v = f.maxVelocity();
+      if (v > peak) peak = v;
+    }
+    var coincident = 0;
+    for (var i = 0; i < f.n; i++)
+      for (var j = i + 1; j < f.n; j++) {
+        var ax = f.px[i] - f.px[j], ay = f.py[i] - f.py[j];
+        if (ax * ax + ay * ay < 1e-12) coincident++;
+      }
+    return { n: f.n, peak: peak, coincident: coincident, nan: f.hasNaN() };
+  }
+
+  var once = pourRun(1), twice = pourRun(2), fourTimes = pourRun(4);
+  ok('a single pour stacks nothing on itself', once.coincident === 0 && !once.nan,
+     once.n + ' particles, max |v| ' + once.peak.toFixed(2) + ' m/s');
+  ok('pouring twice between steps adds no coincident particles',
+     twice.coincident === 0, twice.coincident + ' coincident pairs');
+  ok('pouring four times between steps adds no more water than once',
+     fourTimes.n === once.n && fourTimes.coincident === 0,
+     fourTimes.n + ' against ' + once.n + ' particles');
+  ok('and it does not launch the water', fourTimes.peak < once.peak * 1.2 && !fourTimes.nan,
+     'max |v| ' + fourTimes.peak.toFixed(2) + ' vs ' + once.peak.toFixed(2) + ' m/s');
+})();
+
 /* ---------- 11. checking against experiment: dam break ------------- */
 console.log('\n[reference Koshizuka & Oka 1996: the dam break front]');
 (function () {

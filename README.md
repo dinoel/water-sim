@@ -118,6 +118,25 @@ and the flow has died down. If the tap pours into one beaker, the levels have ev
 right to differ: the pressure difference `ρgΔh` is exactly what pushes the water through
 the narrow pipe and covers the head losses on viscosity and on the walls.
 
+### Why pouring used to explode
+
+The pour tool fills the nodes of one global hexagonal lattice and asks
+`hasParticleNear` before filling each, so that a repeated stroke can only add water
+where there is none. But that question was answered from the neighbour grid, and the
+grid is only rebuilt by a physics step. The tool runs once per frame, and a frame does
+not always carry a step — so the second pour between two steps was blind to what the
+first had just added and stacked another particle on the very same node.
+
+Coincident particles are an infinite density, and the next projection threw them
+apart: the water shot upwards instead of falling. It got worse the more frames there
+were per step, which is why it showed up in slow motion. Pouring four times between two
+steps produced 15 527 coincident pairs, 2.7 times the intended amount of water, and
+peak velocities of 28.6 m/s against 10.2.
+
+`hasParticleNear` now also scans the particles added since the last sort — one pour
+long, so it costs nothing — and pouring is idempotent within a frame again: four pours
+between two steps give exactly what one gives. A test holds it there.
+
 ## Liquids
 
 It is not only water that gets poured. Every liquid changes both the physics and the look:
@@ -405,7 +424,7 @@ the sliders on the fly.
 ## Tests
 
 ```bash
-node test/test.js       # 72 checks of the physics and the render
+node test/test.js       # 76 checks of the physics and the render
 node test/parallel.js   # multi-threading: a bit-for-bit match with a single thread
 node test/bench.js      # a breakdown of the step by parts
 ```
@@ -413,12 +432,13 @@ node test/bench.js      # a breakdown of the step by parts
 The number of steps and the density in the multi-threaded test are set by environment
 variables: `STEPS=500 DP=0.026 node test/parallel.js`.
 
-72 checks without a browser: normalisation of the kernels, the boundary integral, the
+76 checks without a browser: normalisation of the kernels, the boundary integral, the
 measured ρ₀, stratification of the liquids (oil floats up, mercury sinks, beer and water
 do not separate, three layers settle by density),
 the SDF and the normals, hydrostatics (water at rest neither flows nor compresses with
 depth), communicating vessels,
-the absence of shooting through a thin wall, filling a tank with the
+the absence of shooting through a thin wall, pouring twice between two steps adding no
+coincident particles, filling a tank with the
 tap to the brim, drawing a wall straight over the water, the connectedness and visibility
 of a jet under acceleration up to 10 m/s at all three quality levels, convergence to the
 Koshizuka & Oka experiment, slow motion damping the water no differently from ordinary

@@ -262,6 +262,7 @@
     this.drag = 0.02;         // air drag, 1/s
 
     this.n = 0;
+    this.gridN = 0;
     var m = this.max;
 
     // --- the neighbour grid (the sizes are needed before allocating memory) ---
@@ -536,7 +537,7 @@
     }
   };
 
-  Fluid.prototype.clear = function () { this.n = 0; };
+  Fluid.prototype.clear = function () { this.n = 0; this.gridN = 0; };
 
   /* Fill a rectangle with hexagonal packing — the same one on which rho0 was measured,
    * so the liquid starts exactly at equilibrium. */
@@ -605,6 +606,7 @@
     qx.set(sqx.subarray(0, n)); qy.set(sqy.subarray(0, n));
     vx.set(svx.subarray(0, n)); vy.set(svy.subarray(0, n));
     fm.set(sf.subarray(0, n)); mt.set(smt.subarray(0, n));
+    this.gridN = n;          // everything past this is not in the grid yet
   };
 
   /*
@@ -1304,11 +1306,29 @@
     return s / n;
   };
 
-  /* Is there a particle closer than r to a point? Over the same neighbour grid.
-   * After a step px == qx, so the grid is current for the present positions too. */
+  /*
+   * Is there a particle closer than r to a point? Over the same neighbour grid.
+   * After a step px == qx, so the grid is current for the present positions too.
+   *
+   * The grid only covers what the last sort saw, and add() appends past its end. Those
+   * newcomers have to be checked separately, or a caller that adds particles and asks
+   * again before the next step — the pour tool, which can run more than once between
+   * two steps — cannot see what it just added and stacks a second particle on the very
+   * same lattice node. Coincident particles are an infinite density, and the next
+   * projection blows them apart: pouring exploded instead of falling. The tail is one
+   * pour long, so scanning it linearly costs nothing.
+   */
   Fluid.prototype.hasParticleNear = function (x, y, r) {
     var inv = 1 / this.cell, gnx = this.gnx, gny = this.gny, gs = this.gstart;
     var px = this.px, py = this.py, r2 = r * r;
+    var dx, dy;
+    // n can shrink between sorts (removeInside, the drain button), so never trust
+    // gridN to still be inside the live range
+    var gridN = this.gridN < this.n ? this.gridN : this.n;
+    for (var u = gridN; u < this.n; u++) {
+      dx = x - px[u]; dy = y - py[u];
+      if (dx * dx + dy * dy < r2) return true;
+    }
     var cx = (x * inv + 1) | 0, cy = (y * inv + 2) | 0;
     if (cx < 0) cx = 0; else if (cx >= gnx) cx = gnx - 1;
     if (cy < 0) cy = 0; else if (cy >= gny) cy = gny - 1;
@@ -1316,8 +1336,9 @@
     var y0 = cy > 0 ? cy - 1 : 0, y1 = cy < gny - 1 ? cy + 1 : gny - 1;
     for (var gy = y0; gy <= y1; gy++) {
       var rb = gy * gnx, s = gs[rb + x0], e = gs[rb + x1 + 1];
+      if (e > gridN) e = gridN;
       for (var j = s; j < e; j++) {
-        var dx = x - px[j], dy = y - py[j];
+        dx = x - px[j]; dy = y - py[j];
         if (dx * dx + dy * dy < r2) return true;
       }
     }
