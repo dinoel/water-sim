@@ -452,8 +452,73 @@
   /* ------------------------------------------------------------------ */
   /* The loop                                                            */
 
-  var DT = 1 / 60;
+  var DT = 1 / 60;              // the reference step: one per drawn frame at speed 1
   var MAX_STEPS = 4;            // the ceiling of physics steps per frame
+  var stepDt = DT;              // the current physics step, in model seconds
+
+  /*
+   * The physics step for the current time speed.
+   *
+   * Slow motion is not a smaller helping of the same 1/60 step — it is the same event
+   * filmed at a higher frame rate. The step shrinks with the slider, so at 0.25x the
+   * solver runs on 1/240 of model time and still produces one freshly solved state per
+   * drawn frame: 240 steps per second of model time instead of 60. Nothing has to be
+   * guessed between frames, which is what used to make slow motion jump — three frames
+   * out of four were ballistic extrapolation that ignored the walls and the density
+   * constraint, and the fourth snapped the water back onto the real solution.
+   *
+   * The cost per second of WALL time does not change, and in fact drops: it is always
+   * about 60 steps, each covering less model time and needing fewer substeps.
+   *
+   * Above 1x the step stays at 1/60 and several are taken per frame, as before — there
+   * is nothing to gain from resolving fast-forward more finely than real time.
+   *
+   * The floor at 1/300 is measured, not decorative — see planPasses below for what
+   * runs out. Under the floor the slider keeps the step and simply takes one every
+   * second or third frame; the water is 10 or 20 times slower by then, so the motion
+   * between solved states is far too small for the eye to break into steps.
+   */
+  function stepFor(speed) {
+    return speed >= 1 ? DT : Math.max(DT / 5, DT * speed);
+  }
+
+  /*
+   * How many substeps and solver iterations a step of this length should get.
+   *
+   * The thing that must stay constant is not the count per step but the number of
+   * density projections per second of MODEL time. Each projection nudges positions and
+   * bleeds a little energy, so running the tuned nine of them on a step that covers a
+   * quarter of the model time means four times the dissipation per second of model
+   * time — the water goes syrupy in slow motion while looking perfectly stable.
+   *
+   * Measured on a shear that starts at a contrast of 3 m/s, as a fraction of what
+   * survives 0.4 s at the default 1/60 x 3 x 3 (540 projections per model second):
+   *
+   *     1/240, 1 sub, 2 iter    480/s     1.00    <- the budget honoured
+   *     1/300, 1 sub, 2 iter    600/s     0.96
+   *     1/240, 1 sub, 3 iter    720/s     0.97
+   *     1/400, 1 sub, 2 iter    800/s     0.86
+   *     1/600, 1 sub, 3 iter   1800/s     0.41    <- fixed counts, the old behaviour
+   *
+   * Substeps go first, since they exist only to keep the INNER step near 1/180 and a
+   * short step has nothing left to split. Iterations take what budget is left but never
+   * drop below two: at one the projection is under-converged and the water turns
+   * springy instead of viscous — peak velocities rose by half and compression trebled,
+   * which is the opposite failure and a worse-looking one.
+   *
+   * At 1/60 this returns 3 and 3, so ordinary playback is untouched.
+   */
+  var PROJ_PER_MODEL_SEC = 540;        // 60 steps x 3 substeps x 3 iterations
+  function planPasses(h) {
+    var sub = Math.round(h * 180);
+    if (sub < 1) sub = 1; else if (sub > 3) sub = 3;
+    var iter = Math.round(PROJ_PER_MODEL_SEC * h / sub);
+    if (iter < 2) iter = 2; else if (iter > 3) iter = 3;
+    passes.sub = sub; passes.iter = iter;
+    return passes;
+  }
+  var passes = { sub: 3, iter: 3 };
+
   var acc = 0, last = performance.now();
   var inFlightDt = 0;
   var stepsThisFrame = 0;
@@ -546,8 +611,8 @@
     var real = app.pool ? app.pool.times[2] : 0;
     if (!(real > 0)) real = performance.now() - app.physT0;
     physEma += (real - physEma) * 0.1;
-    if (!app.paused && acc >= DT && stepsThisFrame < MAX_STEPS) {
-      idleWindow(DT);
+    if (!app.paused && acc >= stepDt && stepsThisFrame < MAX_STEPS) {
+      idleWindow(stepDt);
       startStep();
     } else snapshot();
   }
@@ -556,14 +621,14 @@
   function startStep() {
     var pool = app.pool;
     if (!pool || !pool.ready || pool.busy) return false;
-    if (app.paused || acc < DT) return false;
+    if (app.paused || acc < stepDt) return false;
     snapshot();
-    acc -= DT;
+    acc -= stepDt;
     stepsThisFrame++;
     app.steps = stepsThisFrame;
     app.physT0 = performance.now();
-    inFlightDt = DT;
-    pool.step(DT);
+    inFlightDt = stepDt;
+    pool.step(stepDt);
     return true;
   }
 
@@ -573,10 +638,14 @@
     last = now;
     fpsEma += (1 / Math.max(real, 1e-4) - fpsEma) * 0.06;
 
-    // The slider scales exactly the flow of model time. The physics step stays at
-    // 1/60 for stability, and the smoothness of the slow motion comes from the
-    // intermediate representation timeView before drawing.
+    // The slider scales the flow of model time, and the step scales with it: below 1x
+    // the solver resolves model time more finely instead of standing still between
+    // frames, so every drawn frame is a state it actually solved.
     var simDt = app.paused ? 0 : real * app.speed;
+    stepDt = stepFor(app.speed);
+    var plan = planPasses(stepDt);
+    app.fluid.substeps = plan.sub;
+    app.fluid.iterations = plan.iter;
     stepsThisFrame = 0;
     app.steps = 0;
 
@@ -584,9 +653,9 @@
     if (pool && pool.ready) {
       // --- multi-threaded: the main thread only hands out work and draws ---
       acc += simDt;
-      if (acc > DT * MAX_STEPS) acc = DT * MAX_STEPS;   // we do not pile up debt
+      if (acc > stepDt * MAX_STEPS) acc = stepDt * MAX_STEPS;   // we do not pile up debt
       if (!pool.busy) {
-        if (acc >= DT) { idleWindow(DT); startStep(); }
+        if (acc >= stepDt) { idleWindow(stepDt); startStep(); }
         else { idleWindow(0); snapshot(); }
       }
       app.view = app.snap;
@@ -597,13 +666,13 @@
         acc += simDt;
         // the ceiling on steps: otherwise after switching tabs one long frame
         // causes an avalanche of steps, which makes the next frame longer still
-        while (acc >= DT && stepsThisFrame < MAX_STEPS) {
-          idleWindow(DT);
-          app.fluid.step(DT);
-          app.time += DT;
-          acc -= DT; stepsThisFrame++;
+        while (acc >= stepDt && stepsThisFrame < MAX_STEPS) {
+          idleWindow(stepDt);
+          app.fluid.step(stepDt);
+          app.time += stepDt;
+          acc -= stepDt; stepsThisFrame++;
         }
-        if (acc > DT * MAX_STEPS) acc = 0;
+        if (acc > stepDt * MAX_STEPS) acc = 0;
         app.steps = Math.max(1, stepsThisFrame);
       }
       if (stepsThisFrame === 0) idleWindow(0);
@@ -633,8 +702,14 @@
 
     var t1 = performance.now();
     var view = app.view || app.fluid;
+    /*
+     * What is left to bridge. With a step per frame the accumulator is empty by now, so
+     * this is only the multi-threaded case of drawing a snapshot taken before the step
+     * currently in flight — and it is bounded by the step, which slow motion has already
+     * made small. The long ballistic guesses that used to break slow motion are gone.
+     */
     var renderLead = app.speed < 1
-      ? Math.min(DT, acc + ((pool && pool.ready && pool.busy) ? inFlightDt : 0))
+      ? Math.min(stepDt, acc + ((pool && pool.ready && pool.busy) ? inFlightDt : 0))
       : 0;
     var diffuse = app.diffuse;
     if (renderLead > 0) {

@@ -768,7 +768,65 @@ console.log('\n[the siphon: a primed one flows, an empty one does not self-start
      'source ' + (dry.source() - ds) + ', receiver ' + (dry.receiver() - dr));
 })();
 
-/* ---------- 18. performance ------------------------------------------- */
+/* ---------- 18. slow motion is the same water, finer sampled ---------- */
+console.log('\n[slow motion: damping does not depend on the step]');
+(function () {
+  /*
+   * Slow motion shortens the step so that every drawn frame is solved rather than
+   * guessed. That only tells the truth if the physics is step-independent, and two
+   * things used to break it: XSPH viscosity and wall friction are per-step blends with
+   * no dt of their own, and the substep and iteration counts were fixed, so a shorter
+   * step ran the projection far more often per second of MODEL time. Both drain energy
+   * without touching stability, so nothing here looks wrong — the water just quietly
+   * goes syrupy the moment you move the slider.
+   *
+   * A shear with gravity off measures exactly that, and without the chaos of a free
+   * surface: the top half starts at +1.5 m/s, the bottom at -1.5, and what matters is
+   * how much of the contrast survives a fixed amount of model time.
+   */
+  function shear(dt, sub, iter, seconds) {
+    var W = 3, H = 2, cell = 0.02, dp = 0.05;
+    var s = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
+    s.addBorder(3);
+    s.rebuild();
+    var f = new WS.Fluid({ width: W, height: H, spacing: dp, maxParticles: 4000, solid: s });
+    f.substeps = sub; f.iterations = iter; f.gravityY = 0;
+    f.fillRect(0.3, 0.3, 2.7, 1.7, 0);
+    for (var i = 0; i < f.n; i++) f.vx[i] = f.py[i] < 1.0 ? 1.5 : -1.5;
+    for (var t = 0, n = Math.round(seconds / dt); t < n; t++) f.step(dt);
+    var up = 0, un = 0, dn = 0, dnn = 0;
+    for (i = 0; i < f.n; i++) {
+      if (f.py[i] < 1.0) { up += f.vx[i]; un++; } else { dn += f.vx[i]; dnn++; }
+    }
+    return { keep: (up / un) - (dn / dnn), nan: f.hasNaN() };
+  }
+
+  var SEC = 0.4;
+  var ref = shear(1 / 60, 3, 3, SEC);        // ordinary playback
+  var quarter = shear(1 / 240, 1, 2, SEC);   // 0.25x, the budget honoured
+  var floorSp = shear(1 / 300, 1, 2, SEC);   // 0.2x, the slowest step the app uses
+
+  ok('the reference shear is still there to measure', ref.keep > 1 && !ref.nan,
+     ref.keep.toFixed(3) + ' of the 3.00 m/s contrast left after ' + SEC + ' s');
+
+  var r4 = quarter.keep / ref.keep, r5 = floorSp.keep / ref.keep;
+  ok('0.25x slow motion damps the water the same as 1x',
+     r4 > 0.85 && r4 < 1.15 && !quarter.nan,
+     'kept ' + (r4 * 100).toFixed(0) + '% of the 1/60 shear');
+  ok('the slowest step the slider reaches damps the same too',
+     r5 > 0.85 && r5 < 1.15 && !floorSp.nan,
+     'kept ' + (r5 * 100).toFixed(0) + '% of the 1/60 shear');
+
+  /*
+   * And the shape of the old bug, so this test cannot quietly stop testing anything:
+   * the same short step with the counts left at 3 x 3 must still show the damage.
+   */
+  var naive = shear(1 / 600, 1, 3, SEC).keep / ref.keep;
+  ok('fixed pass counts on a short step really do drain the water', naive < 0.6,
+     'kept only ' + (naive * 100).toFixed(0) + '% — this is what the budget prevents');
+})();
+
+/* ---------- 19. performance ------------------------------------------- */
 console.log('\n[performance]');
 (function () {
   var f = damResult;

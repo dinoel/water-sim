@@ -169,8 +169,9 @@
       </div>
       <label>Time speed <span id="sSpeedv">1.00</span>
         <input type="range" id="sSpeed" min="0.05" max="3" step="0.05"></label>
-      <p class="hintline">Below 1× — smooth slow motion of all the physics,
-        the tap and the spray included. Speeding up past 1× runs into the machine.</p>
+      <p class="hintline">Below 1× the solver takes finer steps instead of fewer, so
+        slow motion is the same water filmed at a higher frame rate — every frame is
+        solved, not guessed. Speeding up past 1× runs into the machine.</p>
 
       <div class="row two" style="margin-top:5px">
         <button id="btnPause">❚❚ Pause</button>

@@ -361,6 +361,12 @@
     this.wallOffset = this.measureWallOffset();
 
     this._probe = [0, 0];
+    /*
+     * Per-material XSPH blend, rescaled for the current step (see phaseForces2).
+     * Scratch, recomputed every step from the shared table — so a worker thread
+     * having its own copy is harmless.
+     */
+    this._viscEff = new Float64Array(MAX_MAT);
     this.stats = { compression: 0 };
     this.setMaterials(cfg.materials || MATERIALS);
   }
@@ -1100,13 +1106,32 @@
     var dvx = this.dx, dvy = this.dy;
     var mat = this.mat, mp = this.matParams;
     var i, j, k, rx, ry, r2, r, gm;
+    /*
+     * XSPH is a per-step blend of the velocity towards the neighbours, not an
+     * acceleration, so it carries no dt of its own. That is fine while the step is
+     * always 1/60, but slow motion shortens the step, and a fixed blend applied more
+     * often per second of model time turns the water into molasses: at 1/480 the mean
+     * kinetic energy of a dam break fell to a tenth of the 1/60 value.
+     *
+     * So the blend is treated as what it physically is — a decay rate — and rescaled
+     * to the length of the step: over dtScale steps a fraction visc each, what
+     * survives is (1 - visc)^dtScale. At dt = 1/60 this is exactly the old number, so
+     * ordinary playback is bit-for-bit unchanged. The same is done for wall friction
+     * in phaseForcesApply.
+     */
+    var dtScale = dt * 60, viscEff = this._viscEff;
+    for (k = 0; k < MAX_MAT; k++) {
+      var v0 = mp[k * MAT_STRIDE + M_VISC];
+      viscEff[k] = (dtScale === 1 || !(v0 > 0)) ? v0
+                 : (v0 >= 1 ? 1 : 1 - Math.pow(1 - v0, dtScale));
+    }
     for (i = i0; i < i1; i++) {
       var cnt2 = ncount[i], base2 = i * MAXN;
       var xi2 = px[i], yi2 = py[i], vxi2 = vx[i], vyi2 = vy[i];
       var rhoi = rho[i] || rho0;
       var nxi = nrmX[i], nyi = nrmY[i];
       var mi = mat[i], oi = mi * MAT_STRIDE;
-      var visc = mp[oi + M_VISC], cohI = mp[oi + M_COH], curI = mp[oi + M_CURV];
+      var visc = viscEff[mi], cohI = mp[oi + M_COH], curI = mp[oi + M_CURV];
       var ax = 0, ay = 0, wx = 0, wy = 0, ex = 0, ey = 0;
       for (k = 0; k < cnt2; k++) {
         j = nbr[base2 + k];
@@ -1170,7 +1195,7 @@
   /* Applying the accumulated increments + wall friction and wetting. */
   Fluid.prototype.phaseForcesApply = function (i0, i1, dt) {
     var vx = this.vx, vy = this.vy, dvx = this.dx, dvy = this.dy;
-    var i;
+    var i, dtScale = dt * 60;
     for (i = i0; i < i1; i++) { vx[i] += dvx[i]; vy[i] += dvy[i]; }
     if (!this.solid) return;
     var hh = this.h;
@@ -1189,7 +1214,9 @@
       var vn = vx[i] * nx + vy[i] * ny;
       var w = 1 - d / hh; if (w < 0) w = 0;
       var tvx = vx[i] - vn * nx, tvy = vy[i] - vn * ny;
+      // a per-step damping fraction, rescaled to the step like the XSPH blend above
       var f = fr * w * w;
+      if (dtScale !== 1 && f > 0) f = f >= 1 ? 1 : 1 - Math.pow(1 - f, dtScale);
       vx[i] -= tvx * f; vy[i] -= tvy * f;
 
       if (ad === 0 || d <= 0) continue;

@@ -16,9 +16,62 @@ python serve.py
 
 The **Time speed** slider controls the time of the whole scene, not just the speed of
 the particles. At `0.25×` the water, the tap, the foam, the spray and the render
-animation all run four times slower. The solver keeps a stable step of `1/60`, and the
-intermediate frames are built from the particle velocities, so the slowdown looks
-smooth, like slow-motion footage, rather than a series of rare jumps.
+animation all run four times slower.
+
+Slow motion works the way it does in a camera: the same event is filmed at a higher
+frame rate. **The step shrinks with the slider** — at `0.5×` the solver runs on `1/120`
+of model time, at `0.25×` on `1/240`, down to a floor of `1/300` — so every drawn frame
+is a state the solver actually computed rather than one interpolated from it. Model
+time is resolved four or five times more finely, and it costs nothing: it is still
+about 60 steps per second of wall time, each simply covering less model time.
+
+This replaced an earlier scheme that kept the step at `1/60` and extrapolated the
+in-between frames ballistically from particle velocities. At `0.25×` that meant three
+frames out of four were a guess that ignored the walls and the density constraint, and
+the fourth snapped the water back onto the real solution — the slower you went, the
+worse it jumped.
+
+Two things had to be fixed to make a shorter step mean the same physics:
+
+**Rate terms have to scale with the step.** XSPH viscosity and wall friction are
+per-step blends of the velocity, carrying no `dt` of their own. That is invisible while
+the step is always `1/60`, but applying the same blend more often per second of model
+time turns water into molasses: over 2 s of a dam break the mean kinetic energy fell
+from 3.53 at `1/60` to 0.37 at `1/480`. Both are now treated as the decay rates they
+are — what survives `n` steps is `(1 − k)ⁿ` — which is exactly the old number at `1/60`
+and correct at every other step size.
+
+**The projection budget has to be held per second of model time.** What must stay
+constant is not the number of substeps and iterations per *step* but the number of
+density projections per second of *model* time — each one nudges positions and bleeds a
+little energy, so running the tuned nine of them on a step covering a quarter of the
+model time means four times the dissipation. The default `1/60 × 3 × 3` sets the
+budget at 540 projections per model second, and the step schedule now spends to it.
+Substeps go first, since they exist only to keep the inner step near `1/180` and a
+short step has nothing left to split; iterations take the remainder but never fall
+below two.
+
+Measured on a shear that starts at a contrast of 3 m/s, as the fraction surviving 0.4 s
+of model time relative to the default:
+
+| step | substeps | iterations | projections / model s | shear kept |
+|---|---|---|---|---|
+| `1/60` | 3 | 3 | 540 | 1.00 (reference) |
+| `1/240` | 1 | 2 | 480 | 1.00 |
+| `1/300` | 1 | 2 | 600 | 0.96 |
+| `1/240` | 1 | 3 | 720 | 0.97 |
+| `1/400` | 1 | 2 | 800 | 0.86 |
+| `1/600` | 1 | 3 | 1800 | **0.41** — fixed counts, the old behaviour |
+
+Hence the step is floored at `1/300` (0.2×). Below that the slider keeps the step and
+takes one every second or third frame instead. That is not a compromise on smoothness:
+at 0.05× the water advances `1/300` s of model time between solved states, which at
+160 px/m is about half a pixel — far below what the eye can resolve as a step.
+
+Dropping to a single iteration would buy more room, and it was rejected: the projection
+comes out under-converged and the water turns springy rather than viscous, with peak
+velocities half again as high and compression trebled. That is the opposite failure and
+the uglier one.
 
 ## Physics
 
@@ -377,7 +430,7 @@ the sliders on the fly.
 ## Tests
 
 ```bash
-node test/test.js       # 73 checks of the physics and the render
+node test/test.js       # 77 checks of the physics and the render
 node test/parallel.js   # multi-threading: a bit-for-bit match with a single thread
 node test/bench.js      # a breakdown of the step by parts
 ```
@@ -385,7 +438,7 @@ node test/bench.js      # a breakdown of the step by parts
 The number of steps and the density in the multi-threaded test are set by environment
 variables: `STEPS=500 DP=0.026 node test/parallel.js`.
 
-73 checks without a browser: normalisation of the kernels, the boundary integral, the
+77 checks without a browser: normalisation of the kernels, the boundary integral, the
 measured ρ₀, stratification of the liquids (oil floats up, mercury sinks, beer and water
 do not separate, three layers settle by density),
 the SDF and the normals, hydrostatics (water at rest neither flows nor compresses with
@@ -394,7 +447,8 @@ and the empty siphon,
 the absence of shooting through a thin wall, filling a tank with the
 tap to the brim, drawing a wall straight over the water, the connectedness and visibility
 of a jet under acceleration up to 10 m/s at all three quality levels, convergence to the
-Koshizuka & Oka experiment, and a performance watchdog.
+Koshizuka & Oka experiment, slow motion damping the water no differently from ordinary
+playback, and a performance watchdog.
 
 ## Performance
 
