@@ -1,22 +1,22 @@
 /*
- * render.js — экранный рендер воды на WebGL2.
+ * render.js — the on-screen render of the water in WebGL2.
  *
- * Частицы не рисуются кружочками. Вместо этого:
- *   1) сцена: фон + стены, затенённые прямо из SDF (та же текстура, что
- *      использует физика), с процедурным камнем;
- *   2) splat: каждая частица размазывается гауссианой в float-буфер.
- *      R — плотность, GB — скорость, A — вспененность;
- *   3) раздельное размытие поля: сглаживает дискретность частиц (дрожание
- *      в 20% от dp под ним исчезает);
- *   4) проход «сколько воды выше»: для затемнения глубины по Бугеру–Ламберту;
- *   5) композит: изоуровень даёт покрытие, псевдовысота H = sqrt(D - T)
- *      даёт нормаль (у кромки крутая, в толще смотрит на зрителя), дальше
- *      преломление фона по нормали, поглощение по спектру воды, отражение
- *      неба по Френелю, блик и пена;
- *   6) брызги, пена и пузырьки — спрайтами поверх.
+ * Particles are not drawn as little circles. Instead:
+ *   1) the scene: background + walls, shaded straight from the SDF (the same texture
+ *      the physics uses), with procedural stone;
+ *   2) splat: every particle is smeared with a gaussian into a float buffer.
+ *      R is the density, GB the velocity, A the foaminess;
+ *   3) separable blur of the field: it smooths out the discreteness of the particles
+ *      (jitter of 20% of dp under it disappears);
+ *   4) the "how much water is above" pass: for depth darkening after Beer-Lambert;
+ *   5) the composite: the isolevel gives the coverage, the pseudo-height H = sqrt(D - T)
+ *      gives the normal (steep at the rim, facing the viewer in the body), then
+ *      refraction of the background along the normal, absorption by the spectrum of
+ *      water, Fresnel reflection of the sky, the highlight and the foam;
+ *   6) spray, foam and bubbles — as sprites on top.
  *
- * Поглощение задано настоящими коэффициентами воды (1/м): красный гаснет
- * в ~20 раз быстрее синего — отсюда бирюза на глубине без всякой раскраски.
+ * The absorption is given by the real coefficients of water (1/m): red dies out
+ * about 20 times faster than blue — hence the turquoise at depth with no tinting at all.
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -26,32 +26,32 @@
 
   /* ------------------------------------------------------------------ */
   /*
-   * Константы сплата. Живут здесь, а не в тексте шейдера, и подставляются
-   * в него — чтобы проверка «видна ли струя» в node считала ровно то же,
-   * что рисует GPU, и они не разъехались при правках.
+   * The splat constants. They live here rather than in the shader text and are
+   * substituted into it — so that the "is the jet visible" check in node computes
+   * exactly what the GPU draws, and the two do not drift apart under edits.
    */
-  var SPLAT_K = 4.5;                        // крутизна гауссианы
-  var SPLAT_EDGE = Math.exp(-SPLAT_K);      // вычитаем, чтобы клякса кончалась на кромке
-  var STRETCH_CAP = 3.0;                    // потолок вытягивания по скорости
-  var STRETCH_MIN = 1.5;                    // м/с, ниже которых не вытягиваем вовсе
-  var ISO_FRAC = 0.5;                       // изоуровень = половина плотности упаковки
-  var COVER_LO = 0.65, COVER_HI = 1.15;     // границы перехода покрытия
+  var SPLAT_K = 4.5;                        // steepness of the gaussian
+  var SPLAT_EDGE = Math.exp(-SPLAT_K);      // subtracted so the blob ends at the rim
+  var STRETCH_CAP = 3.0;                    // the ceiling on stretching by velocity
+  var STRETCH_MIN = 1.5;                    // m/s, below which we do not stretch at all
+  var ISO_FRAC = 0.5;                       // isolevel = half the packing density
+  var COVER_LO = 0.65, COVER_HI = 1.15;     // the bounds of the coverage transition
 
   /*
-   * Во сколько раз клякса вытянута вдоль скорости. Ниже STRETCH_MIN не
-   * вытягиваем: спокойная вода дрожит на месте, и вытягивание там только
-   * раздувало бы её объём на экране.
+   * How many times the blob is stretched along the velocity. Below STRETCH_MIN we do
+   * not stretch: calm water jitters in place, and stretching there would only inflate
+   * its volume on screen.
    */
   function stretchOf(speed, k) {
     return 1 + Math.min(Math.max(speed - STRETCH_MIN, 0) * k, STRETCH_CAP);
   }
 
   /*
-   * Вес кляксы. dAlong — смещение вдоль скорости, dAcross — поперёк.
-   * Амплитуда НЕ гасится при вытягивании: разогнавшаяся струя разносит
-   * частицы вдоль потока ровно во столько же раз, во сколько вытянута
-   * клякса, так что растущий интеграл именно это и компенсирует. Иначе
-   * поле проваливается ниже изоуровня и струя исчезает с экрана.
+   * The weight of a blob. dAlong is the offset along the velocity, dAcross across it.
+   * The amplitude is NOT damped by the stretching: a jet that has picked up speed
+   * spreads its particles along the flow by exactly the same factor as the blob is
+   * stretched, so the growing integral compensates precisely that. Otherwise the field
+   * falls below the isolevel and the jet disappears from the screen.
    */
   function splatWeight(dAlong, dAcross, R, a) {
     var u = dAlong / (R * a), v = dAcross / R;
@@ -61,7 +61,7 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Шейдеры                                                             */
+  /* Shaders                                                             */
 
   var VS_FULL = `#version 300 es
   void main(){
@@ -83,26 +83,26 @@
     return s;
   }`;
 
-  /* --- фон и стены -------------------------------------------------- */
+  /* --- the background and the walls --------------------------------- */
   var FS_SCENE = `#version 300 es
   precision highp float;
   uniform sampler2D uSdf;
   uniform vec2 uRes;
   uniform float uPxPerM;
   uniform float uWallTex;
-  uniform float uBackLight;   // яркость панели позади аквариума
-  uniform float uFill;        // подсветка со стороны камеры
+  uniform float uBackLight;   // brightness of the panel behind the tank
+  uniform float uFill;        // fill light from the camera side
   out vec4 o;
   ` + COMMON + `
   uniform vec2 uSdfTexel;
   float sdfRaw(vec2 uv){ return texture(uSdf, uv).r; }
 
   /*
-   * Кисть растрируется по ячейкам сетки расстояний, и точный EDT честно
-   * повторяет эту лесенку — кромка стены выглядит зубчатой. Физике это не
-   * мешает (там масштаб частицы крупнее ячейки), а глазу мешает, поэтому
-   * для показа усредняем поле по кресту из девяти отсчётов: изолиния
-   * выпрямляется, а положение стенки остаётся тем же.
+   * The brush is rasterised over the cells of the distance grid, and an exact EDT
+   * honestly repeats that staircase — the edge of a wall looks jagged. This does not
+   * bother the physics (the particle scale there is coarser than a cell) but it does
+   * bother the eye, so for display we average the field over a cross of nine samples:
+   * the isoline straightens out while the position of the wall stays the same.
    */
   float sdf(vec2 uv){
     vec2 e = uSdfTexel * 0.8;
@@ -117,57 +117,57 @@
   void main(){
     vec2 px = gl_FragCoord.xy;
     vec2 uv = vec2(px.x / uRes.x, 1.0 - px.y / uRes.y);
-    float d = sdf(uv);                       // метры, >0 вне тела
+    float d = sdf(uv);                       // metres, >0 outside a body
     float dpx = d * uPxPerM;
 
     /*
-     * Фон — не стена, а СВЕТОВАЯ ПАНЕЛЬ позади аквариума, светящая в камеру.
+     * The background is not a wall but a LIGHT PANEL behind the tank, shining into the camera.
      *
-     * Так снимают жидкости: рассеиватель ставят за объект, и жидкость
-     * начинает светиться на просвет. Здесь это ещё и физически выгодно —
-     * свет идёт сквозь толщу, и закон Бугера–Ламберта работает в полную
-     * силу: цвет воды рождается поглощением по пути к зрителю, а не
-     * подкраской.
+     * That is how liquids are shot: a diffuser is put behind the subject, and the liquid
+     * starts to glow against the light. Here this is physically convenient too — the
+     * light goes through the body, and the Beer-Lambert law works at full strength: the
+     * colour of the water is born of absorption on the way to the viewer, not of
+     * tinting.
      *
-     * Панель не гладкая: по ней идёт решётка переплётов. Без рисунка не было
-     * бы видно преломления — искажать оказалось бы нечего.
+     * The panel is not smooth: a lattice of glazing bars runs across it. Without a
+     * pattern the refraction would not be visible — there would be nothing to distort.
      */
     vec2 tile = px / vec2(78.0, 62.0);
     vec2 fr = abs(fract(tile) - 0.5) * 2.0;
     float seam = smoothstep(0.86, 0.995, max(fr.x, fr.y));
     float cellN = hash(floor(tile) + 3.7);
 
-    // мягкий спад к краям: у рассеивателя есть размер, к углам он темнеет
+    // a soft falloff towards the edges: the diffuser has a size, it darkens at the corners
     vec2 pd = (uv - vec2(0.5, 0.44)) * vec2(1.0, 1.2);
     float falloff = 1.0 / (1.0 + 1.6 * dot(pd, pd));
-    falloff *= 0.84 + 0.30 * pow(1.0 - uv.y, 1.5);   // свет заведён сверху
+    falloff *= 0.84 + 0.30 * pow(1.0 - uv.y, 1.5);   // the light comes from above
 
     /*
-     * Середина теплее краёв. У лампы за рассеивателем так всегда, и это одна
-     * из примет настоящего источника: ровный по цвету свет глаз читает как
-     * заливку.
+     * The middle is warmer than the edges. With a lamp behind a diffuser it always is,
+     * and this is one of the marks of a real source: light that is even in colour reads
+     * to the eye as a flat wash.
      */
     vec3 warm = mix(vec3(0.74, 0.83, 1.00), vec3(1.0, 0.94, 0.82), falloff);
     vec3 bg = warm * uBackLight * falloff;
 
-    // переплёты — это тень, но не провал в чёрный: иначе на них лезет
-    // цветная кайма от преломления, а сам кадр становится графичным
+    // the bars are a shadow, but not a fall into black: otherwise a coloured fringe
+    // from the refraction climbs onto them, and the frame itself turns graphic
     bg *= 1.0 - seam * 0.72;
-    bg *= 0.90 + 0.20 * fbm(px / 70.0) + (cellN - 0.5) * 0.05;   // матировка
+    bg *= 0.90 + 0.20 * fbm(px / 70.0) + (cellN - 0.5) * 0.05;   // matting
     bg *= 0.94 + 0.10 * fbm(px / 17.0);
     bg *= 1.0 - smoothstep(0.72, 0.10, uv.y) * fbm(px * vec2(0.02, 0.006)) * 0.16;
 
-    // ---- камень ----
-    // Он между панелью и камерой, поэтому в основном силуэт. Фактуру ему
-    // даёт слабая заливка со стороны зрителя, а объём — кромка, на которую
-    // задний свет заходит вскользь.
+    // ---- the stone ----
+    // It is between the panel and the camera, so it is mostly a silhouette. Its texture
+    // comes from the weak fill on the viewer side, and its volume from the rim, onto
+    // which the back light falls at a grazing angle.
     vec2 t = uv * uRes / 26.0;
     float n = fbm(t) * 0.55 + fbm(t * 3.7) * 0.3 + fbm(t * 11.0) * 0.15;
     vec3 stone = mix(vec3(0.19, 0.185, 0.195), vec3(0.52, 0.50, 0.48), n);
     stone *= 0.82 + 0.35 * fbm(t * 0.6);
     stone *= vec3(0.16, 0.17, 0.20) * uFill;
 
-    // нормаль стены из градиента SDF
+    // the wall normal from the SDF gradient
     vec2 e = vec2(1.5 / uRes.x, 1.5 / uRes.y);
     vec2 g = vec2(sdf(uv + vec2(e.x, 0)) - sdf(uv - vec2(e.x, 0)),
                   sdf(uv + vec2(0, e.y)) - sdf(uv - vec2(0, e.y)));
@@ -176,48 +176,48 @@
     stone *= 0.60 + 0.70 * lit;
 
     /*
-     * Контурный свет. Панель шире камня, поэтому её свет заходит на кромку
-     * с изнанки — у подсвеченного сзади предмета всегда светится край. Это
-     * и не даёт ему стать плоской чёрной вырезкой.
+     * Rim light. The panel is wider than the stone, so its light comes onto the rim
+     * from behind — an object lit from the back always has a glowing edge. And that is
+     * what stops it from becoming a flat black cut-out.
      */
     float rimW = 1.0 - smoothstep(0.0, 9.0, -dpx);
     stone += warm * uBackLight * rimW * rimW * 0.16;
     stone += warm * uBackLight * (1.0 - smoothstep(0.0, 2.5, -dpx)) * 0.30;
 
     /*
-     * Тени камня на панели быть не может, и раньше она тут была ошибочно.
-     * Источник света — сама панель, она ЗА камнем; между камнем и зрителем
-     * нет поверхности, на которую тень могла бы лечь. А написано было
-     * затемнение по расстоянию до тела, то есть одинаковое во все стороны,
-     * включая вверх — отсюда и брались тёмные пятна, висящие в воздухе над
-     * камнями. Подсвеченный сзади предмет даёт чистый силуэт; за переход
-     * отвечает контурный свет на кромке, он уже есть выше.
+     * A shadow of the stone on the panel cannot exist, and it used to be here by mistake.
+     * The light source is the panel itself, and it is BEHIND the stone; between the stone
+     * and the viewer there is no surface for a shadow to fall on. What was written was a
+     * darkening by the distance to a body, that is, the same in all directions, upwards
+     * included — and that was where the dark patches hanging in the air above the stones
+     * came from. An object lit from behind gives a clean silhouette; the transition is
+     * handled by the rim light on the edge, which is already there above.
      */
 
     float inside = 1.0 - smoothstep(-1.2, 1.2, dpx);
     /*
-     * На выход — ЛИНЕЙНЫЙ свет. Цвета выше подбирались на глаз, то есть в
-     * гамма-кодировании; переводим их в линейное, потому что дальше идёт
-     * настоящая физика: закон Бугера–Ламберта, рассеяние и Френель — всё
-     * это законы про поток энергии, и в гамма-кодированных числах они
-     * попросту неверны. Обратно в гамму кадр вернётся в пост-проходе.
+     * We output LINEAR light. The colours above were picked by eye, that is, in gamma
+     * encoding; we convert them to linear because what follows is real physics: the
+     * Beer-Lambert law, scattering and Fresnel — these are all laws about a flow of
+     * energy, and in gamma-encoded numbers they are simply wrong. The frame will be
+     * returned to gamma in the post pass.
      */
-    // max перед pow обязателен: затенение уводит камень чуть ниже нуля, а
-    // отрицательное число в дробной степени даёт NaN — он потом расползается
-    // размытием ореола и рвёт кадр чёрными кляксами.
+    // the max before the pow is mandatory: the shading takes the stone a touch below
+    // zero, and a negative number to a fractional power gives a NaN — which then spreads
+    // through the bloom blur and tears the frame with black blobs.
     o = vec4(pow(max(mix(bg, stone, inside), vec3(0.0)), vec3(2.2)), inside);
   }`;
 
-  /* --- пост: свечение бликов и тональная компрессия ------------------ */
+  /* --- post: the glow of the highlights and tone mapping ------------- */
   /*
-   * Композит воды пишется в HDR-буфер, где яркость блика может быть и 20, и
-   * 50. Без этого блик просто упирался в единицу и выглядел плоским белым
-   * пятном — главная примета «отрендерено», а не «снято».
+   * The water composite is written into an HDR buffer, where the brightness of a
+   * highlight can be 20 or 50. Without this the highlight simply hit one and looked
+   * like a flat white patch — the chief mark of "rendered" rather than "shot".
    *
-   * Отсюда два прохода: сначала выделяем то, что ярче единицы, и размываем
-   * (в объективе яркий свет всегда даёт ореол), потом складываем обратно и
-   * прогоняем через плёночную кривую ACES, у которой света уходят в белый
-   * плавно, а не обрезаются.
+   * Hence two passes: first we pick out what is brighter than one and blur it (in a
+   * lens, bright light always gives a halo), then we add it back and run it through
+   * the ACES film curve, in which the highlights roll off to white smoothly instead
+   * of being clipped.
    */
   var FS_BRIGHT = `#version 300 es
   precision highp float;
@@ -226,7 +226,7 @@
   uniform float uThresh;
   out vec4 o;
   void main(){
-    // цель вчетверо мельче источника
+    // the target is four times smaller than the source
     vec2 uv = gl_FragCoord.xy * 4.0 / uSrcRes;
     vec2 t = 1.0 / uSrcRes;
     vec3 s = texture(uSrc, uv + vec2(-1.0,-1.0)*t).rgb
@@ -234,7 +234,7 @@
            + texture(uSrc, uv + vec2(-1.0, 1.0)*t).rgb
            + texture(uSrc, uv + vec2( 1.0, 1.0)*t).rgb;
     s *= 0.25;
-    // страховка от бесконечностей: одна такая расползается размытием
+    // insurance against infinities: one of them spreads through the blur
     s = min(s, vec3(64.0));
     if (!(s.r == s.r && s.g == s.g && s.b == s.b)) s = vec3(0.0);
     float lum = dot(s, vec3(0.2126, 0.7152, 0.0722));
@@ -272,7 +272,7 @@
   out vec4 o;
   ` + COMMON + `
 
-  /* Плёночная кривая ACES: света сходятся к белому плавно. */
+  /* The ACES film curve: the highlights converge to white smoothly. */
   vec3 aces(vec3 x){
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
   }
@@ -283,55 +283,55 @@
     c += texture(uBloom, uv).rgb * uBloomAmt;
     c *= uExposure;
 
-    // виньетка объектива — слабая, только чтобы кадр не был равномерным
+    // the lens vignette — weak, only so that the frame is not uniform
     vec2 d = (uv - 0.5) * vec2(1.0, 0.62);
     c *= 1.0 - uVignette * dot(d, d) * 1.9;
 
     c = aces(c);
-    // в sRGB: считали в линейном свете, экран ждёт гамма-кодированное
+    // to sRGB: we computed in linear light, the screen expects gamma encoding
     c = pow(max(c, 0.0), vec3(1.0 / 2.2));
-    // зерно: убирает полосы на плавных градиентах и добавляет «снятости»
+    // grain: it removes banding on smooth gradients and adds a sense of being shot
     c += (hash(gl_FragCoord.xy * 0.37 + fract(uv.x)) - 0.5) * 0.012;
     o = vec4(c, 1.0);
   }`;
 
-  /* --- splat частиц ------------------------------------------------- */
+  /* --- the particle splat ------------------------------------------- */
   var VS_SPLAT = `#version 300 es
   in vec2 aCorner;
-  in vec2 aPos;      // метры
+  in vec2 aPos;      // metres
   in vec2 aVel;
   in float aFoam;
   in float aMat;
   uniform vec2 uRes;
   uniform float uPxPerM;
-  uniform float uRadius;    // пиксели
-  uniform float uStretch;   // растяжение вдоль скорости
+  uniform float uRadius;    // pixels
+  uniform float uStretch;   // stretching along the velocity
   out vec2 vLocal;
   out vec2 vVel;
   out float vFoam;
   out float vAmp;
-  // Единичный вектор материала считаем здесь: в фрагментном шейдере
-  // индексировать выход переменной нельзя, только константой.
+  // The unit vector of the material is computed here: in a fragment shader an output
+  // variable cannot be indexed by anything but a constant.
   flat out vec4 vMatW;
   void main(){
     vMatW = vec4(equal(ivec4(int(aMat + 0.5)), ivec4(0, 1, 2, 3)));
     vec2 c = vec2(aPos.x * uPxPerM, uRes.y - aPos.y * uPxPerM);
-    // Падающая струя растягивается: частицы расходятся вдоль потока, и
-    // круглые кляксы перестают перекрываться — тонкая струя просто исчезает.
-    // Вытягиваем каплю по направлению движения (заодно это смаз движения),
-    // амплитуду гасим, чтобы поле не «набирало массу» из воздуха.
+    // A falling jet stretches out: the particles spread along the flow, and the round
+    // blobs stop overlapping — a thin jet simply disappears.
+    // We stretch the droplet along the direction of motion (which doubles as motion
+    // blur) and damp the amplitude so the field does not "gain mass" out of thin air.
     float sp = length(aVel);
     float a = 1.0 + min(max(sp - ${STRETCH_MIN.toFixed(1)}, 0.0) * uStretch,
                         ${STRETCH_CAP.toFixed(1)});
     vec2 dir = sp > 1e-4 ? aVel / sp : vec2(0.0, 1.0);
-    dir.y = -dir.y;                       // экранная ось Y смотрит вниз
+    dir.y = -dir.y;                       // the screen Y axis points down
     vec2 perp = vec2(-dir.y, dir.x);
     vec2 off = (dir * aCorner.x * a + perp * aCorner.y) * uRadius;
     gl_Position = vec4((c + off) / uRes * 2.0 - 1.0, 0.0, 1.0);
     vLocal = aCorner;
     vVel = aVel;
     vFoam = aFoam;
-    // амплитуду не гасим — см. комментарий к splatWeight
+    // we do not damp the amplitude — see the comment on splatWeight
     vAmp = 1.0;
   }`;
 
@@ -347,15 +347,15 @@
   void main(){
     float r2 = dot(vLocal, vLocal);
     if (r2 > 1.0) discard;
-    // гауссиана, зануленная на кромке (константы общие с splatWeight)
+    // a gaussian zeroed at the rim (the constants are shared with splatWeight)
     float w = max(exp(-${SPLAT_K.toFixed(1)} * r2) - ${SPLAT_EDGE.toFixed(6)}, 0.0) * vAmp;
     o = vec4(w, vVel * w, vFoam * w);
-    // вес кладём в канал своей жидкости: сумма каналов равна плотности,
-    // а их отношение даёт долю каждой жидкости в пикселе
+    // we put the weight into the channel of its own liquid: the sum of the channels is
+    // the density, and their ratio gives the share of each liquid in the pixel
     oMat = vMatW * w;
   }`;
 
-  /* --- простой режим: SDF-стены и отдельные частицы ---------------- */
+  /* --- the simple mode: SDF walls and individual particles ---------- */
   var FS_SIMPLE_SCENE = `#version 300 es
   precision mediump float;
   uniform sampler2D uSdf;
@@ -405,21 +405,21 @@
     o = vec4(c, 1.0);
   }`;
 
-  /* --- раздельное размытие ------------------------------------------ */
-  /* Размываем оба поля разом: отсчёты берутся в одних и тех же точках,
-     поэтому доли жидкостей сглаживаются согласованно с плотностью. */
+  /* --- the separable blur -------------------------------------------- */
+  /* We blur both fields at once: the samples are taken at the very same points,
+     so the liquid shares are smoothed consistently with the density. */
   var FS_BLUR = `#version 300 es
   precision highp float;
   uniform sampler2D uSrc;
   uniform sampler2D uSrcMat;
-  uniform vec2 uDir;         // шаг в пикселях источника
+  uniform vec2 uDir;         // the step in pixels of the source
   uniform vec2 uSrcRes;
   layout(location = 0) out vec4 o;
   layout(location = 1) out vec4 oMat;
   void main(){
     vec2 texel = 1.0 / uSrcRes;
     vec2 uv = gl_FragCoord.xy * texel;
-    // 9 отсчётов, попарно снятых билинейной выборкой = гауссиана шириной ~13
+    // 9 samples, taken pairwise by bilinear sampling = a gaussian of width ~13
     const float off[5] = float[5](0.0, 1.4117, 3.2941, 5.1765, 7.0588);
     const float wt[5]  = float[5](0.1964, 0.2969, 0.0944, 0.0104, 0.0003);
     vec4 s = texture(uSrc, uv) * wt[0];
@@ -434,7 +434,7 @@
     o = s; oMat = sm;
   }`;
 
-  /* --- сколько воды над пикселем (для затемнения глубины) ----------- */
+  /* --- how much water is above a pixel (for depth darkening) -------- */
   var FS_ABOVE = `#version 300 es
   precision highp float;
   uniform sampler2D uField;
@@ -447,7 +447,7 @@
     float acc = 0.0;
     float stepPx = uRes.y / 22.0;
     for (int i = 1; i <= 22; i++){
-      float y = gl_FragCoord.y + float(i) * stepPx;   // экранный верх = +y
+      float y = gl_FragCoord.y + float(i) * stepPx;   // the screen top is +y
       if (y > uRes.y) break;
       float d = texture(uField, vec2(gl_FragCoord.x, y) / uRes).r;
       acc += smoothstep(uIso * 0.55, uIso * 1.25, d);
@@ -455,7 +455,7 @@
     o = vec4(acc * stepPx * uMPerPx, 0.0, 0.0, 1.0);
   }`;
 
-  /* --- композит ------------------------------------------------------ */
+  /* --- the composite -------------------------------------------------- */
   var FS_WATER = `#version 300 es
   precision highp float;
   uniform sampler2D uField;
@@ -464,65 +464,65 @@
   uniform vec2 uRes;
   uniform float uIso;
   uniform float uFull;
-  uniform float uTankDepth;     // метры «в глубину экрана»
-  uniform float uAbsorb;        // множитель поглощения
-  uniform float uScatter;       // мутность (однократное рассеяние)
+  uniform float uTankDepth;     // metres "into the depth of the screen"
+  uniform float uAbsorb;        // the absorption multiplier
+  uniform float uScatter;       // turbidity (single scattering)
   uniform float uRefract;
   uniform float uHeight;
   uniform float uFoamAmt;
   uniform float uSpec;
   uniform float uBlur;
   uniform float uRipple;
-  uniform float uFoamLight;    // чем освещена пена, в линейных единицах
+  uniform float uFoamLight;    // what the foam is lit by, in linear units
   uniform float uTime;
-  uniform sampler2D uMat;      // доли жидкостей в пикселе
-  uniform vec3 uAbsorbK[4];     // 1/м, по жидкостям
+  uniform sampler2D uMat;      // the shares of the liquids in a pixel
+  uniform vec3 uAbsorbK[4];     // 1/m, per liquid
   uniform vec3 uScatterK[4];
   uniform vec3 uFoamCol[4];
-  uniform vec4 uMetal;         // «металличность» каждой жидкости
+  uniform vec4 uMetal;         // the "metalness" of each liquid
   uniform vec4 uIor;
   out vec4 o;
   ` + COMMON + `
 
   float fieldAt(vec2 p){ return texture(uField, p / uRes).r; }
-  // Псевдовысота: 0 на кромке воды, 1 в полной толще. Купол sqrt даёт у края
-  // крутую нормаль (там поверхность отворачивается от зрителя), а в глубине —
-  // почти фронтальную. Нормировка на (uFull-uIso) делает ползунок рельефа
-  // независимым от размера частиц.
+  // The pseudo-height: 0 at the rim of the water, 1 in the full body. The sqrt dome
+  // gives a steep normal at the edge (there the surface turns away from the viewer) and
+  // an almost frontal one deeper in. Normalising by (uFull-uIso) makes the relief slider
+  // independent of the particle size.
   float heightAt(vec2 p){
     return sqrt(max(0.0, fieldAt(p) - uIso) / max(uFull - uIso, 1e-4));
   }
 
-  // Вид сбоку: камера смотрит горизонтально, поверхность воды в основном
-  // обращена к зрителю, поэтому отражается «комната» за камерой —
-  // светлый потолок сверху, тёмный пол снизу и лампа слева вверху.
+  // A side view: the camera looks horizontally, the water surface mostly faces the
+  // viewer, so what is reflected is the "room" behind the camera — a light ceiling
+  // above, a dark floor below and a lamp at the upper left.
   /*
-   * Отражение — главный источник правдоподобия для воды: она почти не имеет
-   * собственного цвета и живёт тем, что показывает вокруг. Поэтому здесь не
-   * просто градиент, а грубая «комната» за спиной зрителя: тёмный пол,
-   * светлый потолок, узкая яркая полоса окна и две лампы. Всё в линейном
-   * свете, лампы намеренно ярче единицы — именно из них потом растёт ореол.
+   * Reflection is the chief source of plausibility for water: it has almost no colour
+   * of its own and lives by showing what is around it. So this is not simply a gradient
+   * but a rough "room" behind the viewer: a dark floor, a light ceiling, a narrow bright
+   * strip of window and two lamps. All in linear light, the lamps deliberately brighter
+   * than one — it is out of them that the halo later grows.
    */
   vec3 env(vec3 d){
     /*
-     * Теперь свет стоит ЗА аквариумом, значит комната перед ним тёмная и
-     * отражать почти нечего — как и бывает при съёмке на просвет. Оставлен
-     * слабый верхний отблеск: часть света панели возвращается от потолка, и
-     * без него поверхность воды теряет линию.
+     * The light now stands BEHIND the tank, which means the room in front of it is dark
+     * and there is almost nothing to reflect — as is indeed the case when shooting
+     * against the light. A weak top glint is left: part of the panel light comes back
+     * from the ceiling, and without it the water surface loses its line.
      */
     float t = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 c = mix(vec3(0.004, 0.005, 0.008), vec3(0.10, 0.12, 0.16), pow(t, 1.8));
     float band = exp(-pow((d.y - 0.34) * 6.0, 2.0));
     c += vec3(0.45, 0.55, 0.72) * band * 0.35;
-    // две лампы: тёплая слева сверху и слабая холодная справа
+    // two lamps: a warm one at the upper left and a weak cold one at the right
     vec3 l1 = normalize(vec3(-0.40, 0.70, 0.59));
     vec3 l2 = normalize(vec3(0.62, 0.52, 0.59));
     /*
-     * clamp, а не max — обязательно. Скалярное произведение двух единичных
-     * векторов может выйти 1.0000001 из-за округления, и тогда возведение в
-     * 900-ю степень даёт бесконечность. Дальше она попадает в яркостный
-     * проход, там Inf/Inf превращается в NaN, размытие разносит его по
-     * округе — и в кадре появляется чёрный клин.
+     * clamp, not max — this is mandatory. The dot product of two unit vectors can come
+     * out as 1.0000001 because of rounding, and then raising it to the 900th power gives
+     * an infinity. Further on it lands in the brightness pass, there Inf/Inf turns into
+     * a NaN, the blur carries it around the neighbourhood — and a black wedge appears in
+     * the frame.
      */
     float d1 = clamp(dot(d, l1), 0.0, 1.0), d2 = clamp(dot(d, l2), 0.0, 1.0);
     c += vec3(1.0, 0.93, 0.80) * pow(d1, 900.0) * 14.0;
@@ -540,8 +540,8 @@
     vec4 sc = texture(uScene, uv);
     vec3 scene = sc.rgb;
 
-    // Мокрый камень: там, где вода касается стенки, поверхность темнеет и
-    // начинает бликовать — плёнка воды заполняет микрорельеф.
+    // Wet stone: where the water touches a wall, the surface darkens and starts to
+    // glint — a film of water fills the micro-relief.
     float wet = smoothstep(uIso * 0.03, uIso * 0.5, D) * sc.a;
     if (wet > 0.0) {
       scene = mix(scene, scene * scene * 1.35, wet * 0.85);
@@ -554,7 +554,7 @@
     vec2 vel = f.gb / max(D, 1e-4);
     float foam = f.a / max(D, 1e-4);
 
-    // ---- что за жидкость в этом пикселе ----
+    // ---- which liquid is in this pixel ----
     vec4 mw = texture(uMat, uv);
     float mTot = mw.x + mw.y + mw.z + mw.w;
     vec4 frac = mTot > 1e-5 ? mw / mTot : vec4(1.0, 0.0, 0.0, 0.0);
@@ -567,31 +567,31 @@
     float metal = dot(uMetal, frac);
     float ior = dot(uIor, frac);
 
-    // ---- нормаль поверхности ----
+    // ---- the surface normal ----
     float e = 1.25;
     float hx = heightAt(px + vec2(e, 0.0)) - heightAt(px - vec2(e, 0.0));
     float hy = heightAt(px + vec2(0.0, e)) - heightAt(px - vec2(0.0, e));
     vec3 nRaw = vec3(-hx * uHeight, -hy * uHeight, 1.0);
     /*
-     * Наклон ограничен, и это не косметика. Псевдовысота — корень из поля
-     * плотности, а у корня производная на кромке уходит в бесконечность:
-     * ровно по краю воды нормаль разворачивается скачком, где-то обязательно
-     * совпадает с направлением на источник и ловит полное зеркало. По всей
-     * береговой линии шла режущая белая нить, а ореол её ещё и размазывал.
-     * У настоящей воды кромка заворачивается плавно, на масштабе мениска.
+     * The tilt is limited, and this is not cosmetics. The pseudo-height is the root of
+     * the density field, and the derivative of a root goes to infinity at the rim:
+     * exactly along the edge of the water the normal turns over abruptly, somewhere it
+     * is bound to coincide with the direction to the source and catch a full mirror. A
+     * cutting white thread ran along the whole shoreline, and the halo smeared it as
+     * well. In real water the rim curls over smoothly, on the scale of the meniscus.
      */
     float tilt = length(nRaw.xy);
-    if (tilt > 2.6) nRaw.xy *= 2.6 / tilt;      // не круче ~69° к зрителю
+    if (tilt > 2.6) nRaw.xy *= 2.6 / tilt;      // no steeper than ~69° to the viewer
     vec3 n = normalize(nRaw);
 
     /*
-     * Капиллярная рябь. Это не украшение: гладкой воды не бывает, и именно
-     * мелкая рябь даёт то дробное мерцание, по которому глаз опознаёт
-     * жидкость. Без неё поверхность читается как крашеный гель.
+     * Capillary ripple. This is not decoration: smooth water does not exist, and it is
+     * exactly the fine ripple that gives the fractional shimmer by which the eye
+     * recognises a liquid. Without it the surface reads as a painted gel.
      *
-     * Две октавы шума, снесённые полем скоростей (рябь живёт на потоке, а
-     * не мерцает на месте) плюс медленный дрейф — чтобы стоячая вода тоже
-     * дышала. Амплитуда растёт с движением: покой глаже, бурление рябее.
+     * Two octaves of noise, carried by the velocity field (the ripple lives on the flow
+     * rather than shimmering in place) plus a slow drift — so that standing water
+     * breathes too. The amplitude grows with motion: calm is smoother, churn is rippled.
      */
     vec2 flow = px * 0.055 - vel * uTime * 2.2;
     float r1 = fbm(flow + uTime * 0.09);
@@ -606,21 +606,21 @@
 
     vec3 view = vec3(0.0, 0.0, 1.0);
 
-    // ---- преломление фона ----
+    // ---- refraction of the background ----
     float thickFrac = clamp((D - uIso) / max(uFull - uIso, 1e-4), 0.0, 1.0);
     vec2 refr = n.xy * uRefract * (0.35 + 0.65 * thickFrac);
     vec2 rstep = refr / uRes * vec2(1.0, -1.0);
     /*
-     * Толща размывает картинку за собой: свет в ней рассеивается, и чем
-     * толще слой, тем меньше видно деталей. Берём несколько отсчётов по
-     * кругу с радиусом, растущим от толщины.
+     * The body blurs the picture behind it: light scatters inside it, and the thicker
+     * the layer, the fewer details are visible. We take several samples around a circle
+     * whose radius grows with the thickness.
      *
-     * Дисперсию — разный показатель преломления для разных длин волн —
-     * берём для каждого канала СВОИМ смещением, но с тем же размытием.
-     * Раньше зелёный брался размытым, а красный с синим резкими: на
-     * контрастной решётке фона это давало ядовитую зелёную кайму по всем
-     * линиям. Разница в показателе преломления воды между красным и
-     * фиолетовым около 1%, поэтому и смещения такие.
+     * The dispersion — a different refractive index for different wavelengths — is taken
+     * with ITS OWN offset per channel, but with the same blur. Previously green was taken
+     * blurred while red and blue were sharp: on the contrasty lattice of the background
+     * that gave a poisonous green fringe along every line. The difference in the
+     * refractive index of water between red and violet is about 1%, hence the size of
+     * the offsets.
      */
     float blur = uBlur * (0.15 + 0.85 * thickFrac) / max(uRes.x, 1.0);
     const vec2 kern[5] = vec2[5](vec2(0.0), vec2(0.95, 0.3), vec2(-0.6, 0.8),
@@ -634,38 +634,39 @@
     }
     back *= 0.2;
 
-    // ---- перенос света в воде: поглощение + однократное рассеяние ----
-    // sigma_a — настоящие коэффициенты поглощения воды (1/м): красный гаснет
-    // почти в 20 раз быстрее синего, отсюда бирюза без всякой раскраски.
-    // Свет, попавший в толщу сверху, гаснет на глубине above, часть его
-    // рассеивается в сторону зрителя по пути path — это и есть свечение воды.
+    // ---- transport of light in water: absorption + single scattering ----
+    // sigma_a are the real absorption coefficients of water (1/m): red dies out almost
+    // 20 times faster than blue, hence the turquoise with no tinting at all.
+    // Light that entered the body from above dies out over the depth above, part of it
+    // scatters towards the viewer along the path — and that is the glow of the water.
     float above = texture(uAbove, uv).r;
     float path = uTankDepth * (0.30 + 0.70 * thickFrac);
     sigA *= uAbsorb;
     vec3 sigS = sigSb * uScatter;
     vec3 sigT = sigA + sigS + 1e-4;
 
-    vec3 Tview = exp(-sigT * path);                // панель сквозь толщу к зрителю
-    vec3 Tdown = exp(-sigT * (above * 1.35));      // свет сверху сквозь слой
+    vec3 Tview = exp(-sigT * path);                // the panel through the body to the viewer
+    vec3 Tdown = exp(-sigT * (above * 1.35));      // light from above through the layer
 
     /*
-     * Свет идёт от панели ЗА аквариумом прямо в камеру, поэтому источником
-     * рассеяния служит она же — то, что мы уже взяли из фона с преломлением.
-     * Часть её света доходит напрямую (Tview), часть рассеивается по пути и
-     * приходит размытой: (sigS/sigT)*(1-Tview). На большой глубине это даёт
-     * постоянную долю — предел диффузии, физически верное поведение.
+     * The light comes from the panel BEHIND the tank straight into the camera, so the
+     * source of the scattering is that same panel — what we have already taken from the
+     * background with refraction. Part of its light arrives directly (Tview), part
+     * scatters along the way and arrives blurred: (sigS/sigT)*(1-Tview). At great depth
+     * this gives a constant fraction — the diffusion limit, physically correct behaviour.
      *
-     * Именно поэтому цвет воды тут рождается сам: красный гаснет по пути в
-     * двадцать раз быстрее синего, и толща на просвет уходит в бирюзу.
+     * This is exactly why the colour of the water is born here on its own: red dies out
+     * along the path twenty times faster than blue, and the body against the light
+     * turns turquoise.
      */
     vec3 inscat = back * (sigS / sigT) * (1.0 - Tview);
-    // остатки верхнего света — слабые, они лишь оживляют приповерхностный слой
+    // the remains of the light from above are weak, they only enliven the near-surface layer
     inscat += vec3(1.0, 0.97, 0.92) * 0.05 * Tdown * (sigS / sigT) * (1.0 - Tview);
     vec3 body = back * Tview + inscat;
 
-    // ---- отражение + Френель (Шлик) ----
-    // F0 = ((n-1)/(n+1))^2: у воды 0.02, у масла 0.036. У металла отражение
-    // почти зеркальное и прозрачности нет вовсе — отсюда отдельная ветка.
+    // ---- reflection + Fresnel (Schlick) ----
+    // F0 = ((n-1)/(n+1))^2: 0.02 for water, 0.036 for oil. A metal reflects almost
+    // mirror-like and has no transparency at all — hence the separate branch.
     vec3 r = reflect(-view, n);
     vec3 refl = env(r);
     float f0 = (ior - 1.0) / (ior + 1.0); f0 *= f0;
@@ -675,33 +676,33 @@
 
     if (metal > 0.001) {
       /*
-       * Ртуть — не жидкость со «своим цветом», а зеркало: отражает 73% и
-       * не пропускает ничего. Кроме окружения подмешиваем то, что за ней:
-       * в виде сбоку зеркало показывает в основном стену позади зрителя,
-       * а её у нас нет — сцена за жидкостью тут ближайшее правдоподобное.
+       * Mercury is not a liquid with "a colour of its own" but a mirror: it reflects 73%
+       * and lets nothing through. Besides the environment we mix in what is behind it:
+       * in a side view a mirror shows mostly the wall behind the viewer, and we have no
+       * such wall — the scene behind the liquid is the nearest plausible thing here.
        */
       vec3 mf0 = vec3(0.78, 0.76, 0.74);
       vec3 mF = mf0 + (1.0 - mf0) * pow(1.0 - ct, 5.0);
       vec3 mirror = (refl * 1.55 + scene * 0.55) * mF;
-      // резкий узкий блик — характерная примета металла
+      // a sharp narrow highlight — the characteristic mark of a metal
       vec3 hm = normalize(normalize(vec3(-0.40, 0.70, 0.59)) + view);
       mirror += vec3(1.0, 0.98, 0.95) * pow(max(dot(n, hm), 0.0), 420.0) * 3.0;
       col = mix(col, mirror, metal);
     }
 
-    // ---- блик ----
-    // Два лепестка: узкий даёт искры на ряби, широкий — общий глянец.
+    // ---- the highlight ----
+    // Two lobes: the narrow one gives sparks on the ripple, the wide one the general gloss.
     vec3 L = normalize(vec3(-0.40, 0.70, 0.59));
     vec3 H = normalize(L + view);
     float nh = clamp(dot(n, H), 0.0, 1.0);
     col += vec3(1.0, 0.97, 0.92) * pow(nh, 220.0) * uSpec * 6.0;
     col += vec3(0.72, 0.84, 1.0) * pow(nh, 22.0) * uSpec * 0.06;
 
-    // ---- пена ----
-    // Пена — не ровная белая краска, а комки пузырьков. Модулируем её
-    // шумом, который сносится вместе с водой: пятна живут на потоке, а не
-    // мерцают на месте.
-    float edge = 1.0 - smoothstep(0.0, 0.55, thickFrac);   // тонкий край
+    // ---- the foam ----
+    // Foam is not an even white paint but clumps of bubbles. We modulate it with noise
+    // that is carried along with the water: the patches live on the flow rather than
+    // shimmering in place.
+    float edge = 1.0 - smoothstep(0.0, 0.55, thickFrac);   // a thin edge
     float fo = clamp(foam * uFoamAmt, 0.0, 1.0);
     fo = clamp(fo + edge * fo * 0.9, 0.0, 1.0);
     if (fo > 0.001) {
@@ -710,37 +711,37 @@
       fo *= smoothstep(0.18, 0.72, lumps * 0.55 + 0.45 + fo * 0.35);
     }
     /*
-     * Пена — не источник света, а рыхлый белый материал: её яркость это
-     * альбедо, помноженное на то, чем её освещают. Цвета в таблице заданы
-     * как воспринимаемые (гамма), поэтому переводим их в линейные и
-     * умножаем на освещённость сцены. Без этого пена шла в кадр с яркостью
-     * 0.95 при воде в 0.03 — то есть в тридцать раз ярче, и любой поток
-     * превращался в сплошное белое пятно.
+     * Foam is not a light source but a loose white material: its brightness is an albedo
+     * multiplied by whatever lights it. The colours in the table are given as perceived
+     * (gamma), so we convert them to linear and multiply by the illumination of the
+     * scene. Without this the foam went into the frame at a brightness of 0.95 against
+     * water at 0.03 — that is, thirty times brighter, and any flow turned into a solid
+     * white patch.
      */
     vec3 foamLit = pow(foamCol, vec3(2.2)) * uFoamLight;
-    // немного блеска: мокрая пена не матовая
+    // a little gloss: wet foam is not matte
     foamLit += vec3(1.0, 0.98, 0.95) * pow(nh, 60.0) * uFoamLight * 0.5;
     col = mix(col, foamLit, fo * 0.9 * (1.0 - metal));
 
-    // ---- каустика ----
-    // Вогнутый участок поверхности собирает свет в пучок, выпуклый —
-    // рассеивает. Знак лапласиана псевдовысоты даёт и то, и другое.
+    // ---- caustics ----
+    // A concave patch of the surface gathers light into a beam, a convex one scatters
+    // it. The sign of the laplacian of the pseudo-height gives both.
     float curv = (heightAt(px + vec2(e,0.0)) + heightAt(px - vec2(e,0.0))
                 + heightAt(px + vec2(0.0,e)) + heightAt(px - vec2(0.0,e))
                 - 4.0 * heightAt(px)) * uHeight;
     float caust = clamp(-curv * 0.55, 0.0, 1.5);
-    // свет успевает погаснуть, пока идёт сквозь толщу — красный первым
+    // the light manages to die out on its way through the body — red first
     col += vec3(0.62, 0.84, 0.95) * Tdown * caust * caust * 0.5 * (1.0 - fo) * (1.0 - metal);
 
     o = vec4(mix(scene, col, cover), 1.0);
   }`;
 
-  /* --- брызги / пена / пузырьки ------------------------------------- */
+  /* --- spray / foam / bubbles --------------------------------------- */
   var VS_DIFFUSE = `#version 300 es
   in vec2 aCorner;
   in vec2 aPos;
   in float aType;
-  in float aLife;     // 0..1 остаток жизни
+  in float aLife;     // 0..1 of the life left
   in float aSize;
   in float aMat;
   uniform vec2 uRes;
@@ -758,7 +759,7 @@
     vCol = uFoamCol[mi];
     vMetal = uMetalD[mi];
     vec2 c = vec2(aPos.x * uPxPerM, uRes.y - aPos.y * uPxPerM);
-    // пузырьки мельче брызг, пена — самая крупная и рыхлая
+    // bubbles are smaller than spray, foam is the largest and loosest
     float r = aSize * uScale * (aType > 1.5 ? 0.75 : (aType > 0.5 ? 1.25 : 0.8));
     gl_Position = vec4((c + aCorner * r) / uRes * 2.0 - 1.0, 0.0, 1.0);
     vLocal = aCorner; vType = aType; vLife = aLife;
@@ -778,21 +779,21 @@
     if (r > 1.0) discard;
     float fade = smoothstep(0.0, 0.35, vLife);
     /*
-     * Спрайты рисуются в тот же линейный HDR-буфер, что и вода, поэтому их
-     * цвет — тоже альбедо, помноженное на освещённость. Капля не светится.
+     * The sprites are drawn into the same linear HDR buffer as the water, so their
+     * colour is an albedo multiplied by the illumination too. A droplet does not glow.
      */
     if (vType > 1.5) {
-      // пузырёк: почти прозрачный, виден светлым ободком и бликом
+      // a bubble: almost transparent, visible by a light ring and a highlight
       float ring = smoothstep(0.50, 0.92, r) * (1.0 - smoothstep(0.92, 1.0, r));
       float gl = pow(max(0.0, 1.0 - length(vLocal - vec2(-0.34, -0.34)) * 2.8), 2.0);
       o = vec4(pow(vec3(0.80, 0.91, 1.0), vec3(2.2)) * uLight * (ring * 0.8 + gl * 2.2),
                (ring * 0.55 + gl * 0.4) * fade);
     } else {
-      // брызги и пена: цвет берём у своей жидкости — пивная пена кремовая,
-      // масляная жёлтая, ртутные капли зеркальные
+      // spray and foam: the colour is taken from their own liquid — beer foam is creamy,
+      // oil foam yellow, mercury droplets mirror-like
       float a = pow(1.0 - r, 1.7);
       vec3 c = pow(vCol, vec3(2.2)) * uLight;
-      // капля круглая: подсветим её с той же стороны, откуда светит лампа
+      // a droplet is round: we light it from the same side the lamp shines from
       c *= 0.75 + 0.9 * pow(max(0.0, 1.0 - length(vLocal - vec2(-0.3, 0.34)) * 1.5), 2.0);
       if (vMetal > 0.5) c = mix(c, (vec3(0.5) + vec3(0.9) * (1.0 - r)) * uLight, 0.85);
       o = vec4(c, a * fade * (vType > 0.5 ? 0.70 : 0.85));
@@ -800,7 +801,7 @@
   }`;
 
   /* ------------------------------------------------------------------ */
-  /* Утилиты GL                                                          */
+  /* GL utilities                                                        */
 
   function compile(gl, type, src, name) {
     var s = gl.createShader(type);
@@ -838,7 +839,7 @@
     return t;
   }
 
-  /* opts.extra — сколько дополнительных цветовых вложений (для MRT). */
+  /* opts.extra — how many additional colour attachments (for MRT). */
   function makeTarget(gl, w, h, internal, format, type, filter, opts) {
     var extra = (opts && opts.extra) || 0;
     var t = newTex(gl, w, h, internal, format, type, filter);
@@ -853,7 +854,7 @@
     }
     var st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    if (st !== gl.FRAMEBUFFER_COMPLETE) throw new Error('FBO неполон: 0x' + st.toString(16));
+    if (st !== gl.FRAMEBUFFER_COMPLETE) throw new Error('FBO is incomplete: 0x' + st.toString(16));
     return res;
   }
 
@@ -867,9 +868,9 @@
     this.maxParticles = cfg.maxParticles;
     this.maxDiffuse = cfg.maxDiffuse;
 
-    // Сначала проверяем поддержку на одноразовом холсте. Если запросить
-    // webgl2 у настоящего холста и отказаться, холст останется навсегда
-    // привязан к gl-контексту, и запасной getContext('2d') вернёт null.
+    // First we check support on a throwaway canvas. If webgl2 is requested from the real
+    // canvas and then declined, the canvas stays bound to a gl context forever, and the
+    // fallback getContext('2d') returns null.
     var why = Renderer.probe();
     if (why) { this.ok = false; this.reason = why; return; }
 
@@ -877,7 +878,7 @@
       alpha: false, antialias: false, depth: false, stencil: false,
       preserveDrawingBuffer: false, powerPreference: 'high-performance'
     });
-    if (!gl) { this.ok = false; this.reason = 'WebGL2 недоступен'; return; }
+    if (!gl) { this.ok = false; this.reason = 'WebGL2 is unavailable'; return; }
     this.gl = gl;
     gl.getExtension('EXT_color_buffer_float');
     gl.getExtension('OES_texture_float_linear');
@@ -886,19 +887,19 @@
     catch (e) { this.ok = false; this.reason = e.message; }
   }
 
-  /* Возвращает причину отказа или null, если всё нужное есть. */
+  /* Returns the reason for the refusal, or null if everything needed is there. */
   Renderer.probe = function () {
     try {
       var t = document.createElement('canvas');
       t.width = t.height = 1;
       var g = t.getContext('webgl2');
-      if (!g) return 'WebGL2 недоступен';
+      if (!g) return 'WebGL2 is unavailable';
       if (!g.getExtension('EXT_color_buffer_float'))
-        return 'нет float-буферов (EXT_color_buffer_float)';
+        return 'no float buffers (EXT_color_buffer_float)';
       var lose = g.getExtension('WEBGL_lose_context');
       if (lose) lose.loseContext();
       return null;
-    } catch (e) { return e.message || 'WebGL2 недоступен'; }
+    } catch (e) { return e.message || 'WebGL2 is unavailable'; }
   };
 
   Renderer.prototype.init = function () {
@@ -917,25 +918,25 @@
     this.pPost = program(gl, VS_FULL, FS_POST, 'post');
 
     /*
-     * Сцена теперь в полуплавающем формате: в линейном свете тёмные тона
-     * занимают крошечный кусок диапазона, и восьми бит на канал не хватает —
-     * на градиентах фона вылезали ступеньки.
+     * The scene is now in a half-float format: in linear light the dark tones take a
+     * tiny piece of the range, and eight bits per channel are not enough — steps showed
+     * up on the gradients of the background.
      */
     this.scene = makeTarget(gl, W, H, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR);
-    // куда пишется композит до тональной компрессии: блик может быть и 50
+    // where the composite is written before tone mapping: a highlight can well be 50
     this.hdr = makeTarget(gl, W, H, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR);
-    // ореол считаем в четверть разрешения — он всё равно размытый
+    // the halo is computed at a quarter resolution — it is blurred anyway
     var bw = W >> 2, bh = H >> 2;
     this.bloomA = makeTarget(gl, bw, bh, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR);
     this.bloomB = makeTarget(gl, bw, bh, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR);
-    // поле плотности и поле долей жидкостей пишутся и размываются парой
+    // the density field and the field of liquid shares are written and blurred as a pair
     this.fieldA = makeTarget(gl, W, H, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR,
                              { extra: 1 });
     this.fieldB = makeTarget(gl, W, H, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR,
                              { extra: 1 });
     this.above = makeTarget(gl, W >> 1, H >> 1, gl.R16F, gl.RED, gl.HALF_FLOAT, gl.LINEAR);
 
-    // SDF стен
+    // the SDF of the walls
     this.sdfTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.sdfTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -944,10 +945,10 @@
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.sdfW = 0;
 
-    // геометрия: пустой VAO для полноэкранных проходов
+    // geometry: an empty VAO for the fullscreen passes
     this.emptyVao = gl.createVertexArray();
 
-    // квадрат для инстансинга
+    // a quad for instancing
     var corners = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
     this.quad = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
@@ -998,8 +999,8 @@
     return vao;
   };
 
-  /* Изоуровень: сколько поле набирает при полной упаковке. Считаем ровно
-   * так же, как rho0 в физике — суммой по гексагональной решётке. */
+  /* The isolevel: how much the field gathers at full packing. We compute it exactly
+   * as rho0 in the physics — as a sum over the hexagonal lattice. */
   Renderer.prototype.calibrate = function (dpPx, radiusPx) {
     var s = 0, dy = dpPx * Math.sqrt(3) / 2;
     var rows = Math.ceil(radiusPx / dy) + 1, cols = Math.ceil(radiusPx / dpPx) + 1;
@@ -1014,8 +1015,8 @@
     this.splatRadius = radiusPx;
   };
 
-  /* Оптику жидкостей раскладываем в массивы под uniform-ы: 4 жидкости,
-   * дальше шейдер смешивает их по долям в пикселе. */
+  /* The optics of the liquids is laid out into arrays for the uniforms: 4 liquids,
+   * and then the shader mixes them by their shares in a pixel. */
   Renderer.prototype.setMaterials = function (list) {
     var absorb = new Float32Array(12), scatter = new Float32Array(12);
     var foamCol = new Float32Array(12);
@@ -1056,7 +1057,7 @@
   Renderer.prototype.drawSimple = function (fluid) {
     var gl = this.gl, W = this.W, H = this.H, u;
 
-    // Фон и стены: один отсчёт SDF на пиксель, без промежуточных буферов.
+    // The background and the walls: one SDF sample per pixel, with no intermediate buffers.
     gl.useProgram(this.pSimpleScene);
     u = this.pSimpleScene._u;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.sdfTex);
@@ -1066,7 +1067,7 @@
     gl.disable(gl.BLEND);
     this.fullscreen(null);
 
-    // Частицы рисуются прямо на экран плоскими цветными кружками.
+    // The particles are drawn straight to the screen as flat coloured circles.
     var n = Math.min(fluid.n, this.maxParticles), d = this.splatData;
     for (var i = 0, k = 0; i < n; i++) {
       d[k++] = fluid.px[i]; d[k++] = fluid.py[i];
@@ -1090,7 +1091,7 @@
   Renderer.prototype.draw = function (fluid, diffuse, p) {
     var gl = this.gl, W = this.W, H = this.H, u;
 
-    // ---- 1. сцена (перерисовываем, когда изменились стены или свет) ----
+    // ---- 1. the scene (redrawn when the walls or the light have changed) ----
     if (this._bl !== p.backLight || this._fl !== p.fill) {
       this._bl = p.backLight; this._fl = p.fill; this.sceneDirty = true;
     }
@@ -1109,7 +1110,7 @@
       this.sceneDirty = false;
     }
 
-    // ---- 2. splat частиц в float-поле ----
+    // ---- 2. the splat of the particles into the float field ----
     var n = fluid.n, d = this.splatData;
     if (n > this.maxParticles) n = this.maxParticles;
     var fmat = fluid.mat;
@@ -1139,7 +1140,7 @@
       gl.disable(gl.BLEND);
     }
 
-    // ---- 3. размытие поля ----
+    // ---- 3. the blur of the field ----
     var passes = p.smooth | 0;
     var src = this.fieldA, dst = this.fieldB;
     gl.useProgram(this.pBlur);
@@ -1157,7 +1158,7 @@
     }
     var field = src;
 
-    // ---- 4. сколько воды выше ----
+    // ---- 4. how much water is above ----
     gl.useProgram(this.pAbove);
     u = this.pAbove._u;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, field.tex);
@@ -1167,7 +1168,7 @@
     gl.uniform1f(u.uMPerPx, 1 / this.pxPerM);
     this.fullscreen(this.above);
 
-    // ---- 5. композит воды ----
+    // ---- 5. the water composite ----
     gl.useProgram(this.pWater);
     u = this.pWater._u;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, field.tex);
@@ -1199,9 +1200,9 @@
     gl.uniform1f(u.uFoamLight, p.foamLight);
     gl.uniform1f(u.uTime, p.time);
     gl.disable(gl.BLEND);
-    this.fullscreen(this.hdr);       // не на экран, а в HDR-буфер
+    this.fullscreen(this.hdr);       // not to the screen but into the HDR buffer
 
-    // ---- 6. брызги, пена, пузырьки ----
+    // ---- 6. spray, foam, bubbles ----
     var dn = diffuse ? Math.min(diffuse.n, this.maxDiffuse) : 0;
     if (dn > 0) {
       var dd = this.diffData, dmat = diffuse.mat;
@@ -1234,7 +1235,7 @@
     }
     gl.bindVertexArray(null);
 
-    // ---- 7. ореол от бликов ----
+    // ---- 7. the halo from the highlights ----
     var bw = this.bloomA.w, bh = this.bloomA.h;
     gl.useProgram(this.pBright);
     u = this.pBright._u;
@@ -1257,7 +1258,7 @@
       this.fullscreen(this.bloomA);
     }
 
-    // ---- 8. тональная компрессия на экран ----
+    // ---- 8. tone mapping to the screen ----
     gl.useProgram(this.pPost);
     u = this.pPost._u;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.hdr.tex);
@@ -1272,7 +1273,7 @@
 
   return {
     Renderer: Renderer,
-    // выставлено наружу, чтобы тест мог посчитать поле теми же формулами
+    // exposed outwards so that the test can compute the field by the same formulas
     splat: {
       K: SPLAT_K, EDGE: SPLAT_EDGE, STRETCH_CAP: STRETCH_CAP,
       ISO_FRAC: ISO_FRAC, COVER_LO: COVER_LO, COVER_HI: COVER_HI,

@@ -1,30 +1,30 @@
 /*
  * solver.js — Position Based Fluids (Macklin & Müller, SIGGRAPH 2013), 2D.
  *
- * Никаких обращений к DOM: файл грузится и в браузере, и в node (тесты).
+ * No DOM access at all: the file loads both in a browser and in node (the tests).
  *
- * Физика:
- *   - несжимаемость через проекцию ограничения плотности C_i = rho_i/rho0 - 1
- *   - ядра Poly6 / Spiky в ДВУМЕРНОЙ нормировке (4/(pi h^8), grad -30/(pi h^5))
- *   - rho0 не захардкожена, а измеряется на гексагональной упаковке при старте,
- *     поэтому шаг частиц dp и радиус ядра h можно менять свободно
- *   - artificial pressure s_corr (борьба с tensile instability)
- *   - XSPH-вязкость, vorticity confinement (возврат сбитой завихрённости)
- *   - когезия и член кривизны по Akinci — капли, мениск, поверхностное натяжение
- *   - адгезия к стенкам: вода смачивает поверхность и стекает по ней
- *   - граница: SDF + аналитический граничный член плотности. Недостающая
- *     за стенкой жидкость считается интегралом ядра по полуплоскости —
- *     таблица считается численно при инициализации, поэтому давление у стенки
- *     физически корректно, а не подобрано на глаз
- *   - непрерывная детекция столкновений (марш по SDF): быстрые капли не
- *     проскакивают сквозь тонкие стенки
+ * The physics:
+ *   - incompressibility through projection of the density constraint C_i = rho_i/rho0 - 1
+ *   - Poly6 / Spiky kernels in TWO-DIMENSIONAL normalisation (4/(pi h^8), grad -30/(pi h^5))
+ *   - rho0 is not hardcoded but measured on hexagonal packing at start-up,
+ *     so the particle spacing dp and the kernel radius h can be changed freely
+ *   - artificial pressure s_corr (the fight against tensile instability)
+ *   - XSPH viscosity, vorticity confinement (restoring the vorticity that was lost)
+ *   - cohesion and the curvature term after Akinci — droplets, meniscus, surface tension
+ *   - adhesion to the walls: water wets a surface and runs down it
+ *   - the boundary: SDF plus an analytic boundary term for the density. The liquid
+ *     missing behind a wall is computed as an integral of the kernel over the half-plane —
+ *     the table is computed numerically at initialisation, so the pressure at a wall is
+ *     physically correct rather than fitted by eye
+ *   - continuous collision detection (a march along the SDF): fast droplets do not
+ *     slip through thin walls
  *
- * Производительность: частицы каждый кадр физически переупорядочиваются по
- * ячейкам сетки — соседи лежат рядом в памяти, кэш попадает.
+ * Performance: every frame the particles are physically reordered by grid cells —
+ * neighbours lie next to each other in memory, and the cache hits.
  *
- * Единицы СИ: метры, секунды, g = 9.81 м/с². Масса частицы m = 1 (условная),
- * rho0 — поверхностная плотность в 2D; силы, зависящие от массы, имеют
- * собственные безразмерные коэффициенты.
+ * SI units: metres, seconds, g = 9.81 m/s². The particle mass m = 1 (nominal),
+ * rho0 is a surface density in 2D; the forces that depend on mass have their own
+ * dimensionless coefficients.
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -32,17 +32,17 @@
 }(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  // Потолок числа соседей. При h = 2.2*dp равновесная упаковка даёт ~16,
-  // в ударах и сжатии наблюдалось до 21 — 32 оставляет запас и при этом
-  // держит списки соседей вдвое компактнее в кэше.
+  // The ceiling on the number of neighbours. At h = 2.2*dp equilibrium packing gives ~16,
+  // and up to 21 was observed in impacts and compression — 32 leaves room to spare while
+  // keeping the neighbour lists twice as compact in the cache.
   var MAXN = 32;
-  var MAX_SLOTS = 32;      // потолок числа рабочих потоков
-  var SLOT_STRIDE = 16;    // 16 * 4 байта = линия кэша на поток
+  var MAX_SLOTS = 32;      // the ceiling on the number of worker threads
+  var SLOT_STRIDE = 16;    // 16 * 4 bytes = a cache line per thread
   var SQRT3_2 = Math.sqrt(3) / 2;
 
   /* ------------------------------------------------------------------ */
-  /* Граничная таблица: какая доля ядра срезана полуплоскостью, стоящей
-   * на расстоянии d от частицы. missing(d) = ∫_{x < -d} W dA / ∫ W dA.    */
+  /* The boundary table: what fraction of the kernel is cut off by a half-plane standing
+   * at a distance d from the particle. missing(d) = int_{x < -d} W dA / int W dA.       */
   function buildBoundaryTable(h, samples) {
     samples = samples || 256;
     var k6 = 4 / (Math.PI * Math.pow(h, 8));
@@ -83,11 +83,11 @@
 
   /* ------------------------------------------------------------------ */
   /*
-   * Арена памяти. В однопоточном режиме массивы обычные, в многопоточном —
-   * нарезаются из общего SharedArrayBuffer, чтобы воркеры видели одни и те
-   * же данные без копирования. Размер считается заранее: если формула
-   * разойдётся с фактическими выделениями, арена сразу упадёт с ошибкой,
-   * а не тихо отдаст пересекающиеся куски.
+   * The memory arena. In single-threaded mode the arrays are ordinary ones; in
+   * multi-threaded mode they are carved out of a shared SharedArrayBuffer so that the
+   * workers see the very same data without copying. The size is computed in advance: if
+   * the formula diverges from the actual allocations, the arena fails with an error at
+   * once instead of quietly handing out overlapping pieces.
    */
   function Arena(bytes) {
     var SAB = (typeof SharedArrayBuffer !== 'undefined') ? SharedArrayBuffer : ArrayBuffer;
@@ -98,8 +98,8 @@
   Arena.prototype._take = function (n, bytesPer) {
     var need = n * bytesPer;
     if (this.off + need > this.buf.byteLength)
-      throw new Error('арена памяти исчерпана: нужно ' + (this.off + need) +
-                      ', выделено ' + this.buf.byteLength);
+      throw new Error('the memory arena is exhausted: needed ' + (this.off + need) +
+                      ', allocated ' + this.buf.byteLength);
     var o = this.off; this.off += need;
     return o;
   };
@@ -107,60 +107,60 @@
   Arena.prototype.i32 = function (n) { return new Int32Array(this.buf, this._take(n, 4), n); };
 
   /* ------------------------------------------------------------------ */
-  /* Материалы                                                           */
+  /* Materials                                                           */
 
   var MAX_MAT = 8;
-  var MAT_STRIDE = 16;        // слот на материал, с запасом и по линии кэша
-  // индексы внутри слота
+  var MAT_STRIDE = 16;        // a slot per material, with room to spare and on a cache line
+  // the indices inside a slot
   var M_GSCALE = 0, M_VISC = 1, M_COH = 2, M_CURV = 3,
       M_ADH = 4, M_FRIC = 5, M_FOAM = 6, M_FOAMLIFE = 7, M_DRAG = 8;
 
   /*
-   * Свойства взяты настоящие, в системе СИ. Пересчёт в коэффициенты
-   * решателя — ниже, и он честно оговорен там, где не линеен.
+   * The properties are taken as the real ones, in SI units. The conversion into solver
+   * coefficients is below, and it is honestly spelled out wherever it is not linear.
    *
-   *              плотность  вязкость(Па·с)  натяжение(Н/м)  краевой угол
-   *   вода          998        0.0010           0.072          ~20° (смачивает)
-   *   масло         915        0.0800           0.032          ~10° (смачивает сильно)
-   *   пиво         1010        0.0018           0.045          ~25°
-   *   ртуть       13534        0.0015           0.486         ~140° (НЕ смачивает)
+   *              density  viscosity(Pa·s)  tension(N/m)   contact angle
+   *   water        998        0.0010          0.072         ~20° (wets)
+   *   oil          915        0.0800          0.032         ~10° (wets strongly)
+   *   beer        1010        0.0018          0.045         ~25°
+   *   mercury    13534        0.0015          0.486        ~140° (does NOT wet)
    *
-   * Ртуть тяжелее воды в 13.6 раза и при этом текучее её: кинематическая
-   * вязкость 1.1e-7 против 1.0e-6 у воды. Масло наоборот — 8.7e-5, почти в
-   * сто раз гуще воды.
+   * Mercury is 13.6 times heavier than water and yet more fluid than it: its kinematic
+   * viscosity is 1.1e-7 against 1.0e-6 for water. Oil is the opposite — 8.7e-5, almost a
+   * hundred times thicker than water.
    */
   var MATERIALS = [
     {
-      key: 'water', name: 'Вода', density: 998,
+      key: 'water', name: 'Water', density: 998,
       visc: 0.06, coh: 5.0, curv: 0.12, adh: 0.20, fric: 0.05,
       foam: 5, foamLife: 0.7, drag: 0.02,
-      // 1/м, настоящие коэффициенты поглощения воды
+      // 1/m, the real absorption coefficients of water
       absorb: [0.45, 0.075, 0.025], scatter: [0.030, 0.055, 0.085],
       ior: 1.333, metal: 0, rough: 0.0,
       foamColor: [0.93, 0.96, 0.99]
     },
     {
-      key: 'oil', name: 'Масло', density: 915,
+      key: 'oil', name: 'Oil', density: 915,
       visc: 0.55, coh: 2.2, curv: 0.10, adh: 0.34, fric: 0.10,
       foam: 0.8, foamLife: 0.25, drag: 0.05,
-      // оливковое: жёлто-зелёное, синий гасит почти нацело
+      // olive: yellow-green, it kills the blue almost outright
       absorb: [0.30, 0.16, 2.40], scatter: [0.10, 0.09, 0.025],
       ior: 1.47, metal: 0, rough: 0.0,
       foamColor: [0.90, 0.86, 0.62]
     },
     {
-      key: 'beer', name: 'Пиво', density: 1010,
+      key: 'beer', name: 'Beer', density: 1010,
       visc: 0.07, coh: 3.1, curv: 0.12, adh: 0.22, fric: 0.05,
-      // пена стабилизирована белком: набирается быстро, живёт долго
+      // the foam is stabilised by protein: it builds up fast and lives long
       foam: 14, foamLife: 5.0, drag: 0.02,
       absorb: [0.42, 0.95, 3.20], scatter: [0.09, 0.05, 0.015],
       ior: 1.34, metal: 0, rough: 0.0,
       foamColor: [0.97, 0.94, 0.86]
     },
     {
-      key: 'mercury', name: 'Ртуть', density: 13534,
-      // натяжение в 6.75 раза больше воды, стенки не смачивает вовсе —
-      // прилипание отрицательное, отсюда шарики и выпуклый мениск
+      key: 'mercury', name: 'Mercury', density: 13534,
+      // the tension is 6.75 times that of water, it does not wet the walls at all —
+      // the adhesion is negative, hence the beads and the convex meniscus
       visc: 0.03, coh: 33.0, curv: 0.30, adh: -0.40, fric: 0.02,
       foam: 0, foamLife: 0.2, drag: 0.01,
       absorb: [0, 0, 0], scatter: [0, 0, 0],
@@ -169,39 +169,39 @@
     }
   ];
 
-  var REF_DENSITY = 998;      // всё считается относительно воды
+  var REF_DENSITY = 998;      // everything is computed relative to water
 
   /*
-   * Усиление перепада весов и его границы.
+   * The gain on the weight difference and its bounds.
    *
-   * Теория даёт для капли масла радиусом 0.28 м в воде скорость всплытия
-   * порядка sqrt(A*g*L) = 0.34 м/с (число Атвуда A = 0.043) — то есть
-   * расслоение за считанные секунды. Схема же при линейном перепаде давала
-   * 3 см за 15 секунд: численная диссипация душит всплытие примерно
-   * стократно. Проверено, что виновата не вязкость (её снижение вдесятеро
-   * ускоряет всплытие лишь вдвое), а само рассеяние в решателе.
+   * For a drop of oil of radius 0.28 m in water the theory gives a rise speed of the
+   * order of sqrt(A*g*L) = 0.34 m/s (Atwood number A = 0.043) — that is, stratification
+   * within a few seconds. The scheme, with a linear difference, gave 3 cm in 15 seconds:
+   * numerical dissipation strangles the rise by roughly a factor of a hundred. It has
+   * been checked that the viscosity is not to blame (lowering it tenfold speeds the rise
+   * up only twofold) but the dissipation in the solver itself.
    *
-   * Поэтому перепад умножается на GAIN. Это компенсация затухания, а не
-   * украшательство: с ним исход становится физически верным — масло
-   * всплывает и собирается сверху, как и положено. Знаки и порядок
-   * плотностей при этом остаются настоящими.
+   * So the difference is multiplied by GAIN. This is compensation for the damping, not
+   * embellishment: with it the outcome becomes physically correct — the oil floats up
+   * and gathers on top, as it should. The signs and the order of the densities stay the
+   * real ones.
    */
   var BUOY_GAIN = 4;
-  var GSCALE_MAX = 3;         // потолок «тяжелее окружения»
-  var GSCALE_MIN = -0.75;     // и «легче»
+  var GSCALE_MAX = 3;         // the ceiling on "heavier than the surroundings"
+  var GSCALE_MIN = -0.75;     // and on "lighter"
 
   /*
-   * Насколько слабее держатся друг за друга частицы РАЗНЫХ жидкостей.
-   * Это и есть несмешиваемость: своё притягивает своё сильнее, чем чужое,
-   * поэтому масло и вода сами собираются в отдельные слои. Механизм тот
-   * же, что и в природе, — разница межфазного натяжения.
+   * How much more weakly the particles of DIFFERENT liquids hold on to each other.
+   * This is immiscibility itself: like attracts like more strongly than the other,
+   * so oil and water gather into separate layers on their own. The mechanism is the
+   * same as in nature — the difference in interfacial tension.
    */
   var MIX_COHESION = 0.15;
 
   /*
-   * Сколько байт нужно арене. Список обязан совпадать с выделениями в
-   * конструкторе — при расхождении арена бросит исключение на первом же
-   * запуске, поэтому ошибка не проходит незамеченной.
+   * How many bytes the arena needs. The list must match the allocations in the
+   * constructor — on a mismatch the arena will throw an exception on the very first
+   * run, so the mistake does not go unnoticed.
    */
   Fluid.arenaBytes = function (m, cells) {
     var f32 = 26 * m + 2 * m * MAXN + 2 * MAX_SLOTS * SLOT_STRIDE
@@ -211,109 +211,109 @@
   };
 
   function Fluid(cfg) {
-    this.width = cfg.width;                 // ширина домена, м
-    this.height = cfg.height;               // высота домена, м
-    this.dp = cfg.spacing;                  // равновесное расстояние между частицами
-    this.h = cfg.h || this.dp * 2.2;        // радиус ядра (~14 соседей в 2D)
+    this.width = cfg.width;                 // the width of the domain, m
+    this.height = cfg.height;               // the height of the domain, m
+    this.dp = cfg.spacing;                  // the equilibrium distance between particles
+    this.h = cfg.h || this.dp * 2.2;        // the kernel radius (~14 neighbours in 2D)
     this.max = cfg.maxParticles || 20000;
     this.solid = cfg.solid || null;
 
-    // --- параметры, все меняются на лету ---
+    // --- the parameters, all of them changeable on the fly ---
     this.gravityX = 0;
     this.gravityY = 9.81;
-    // Порог жёсткий: меньше ~9 проекций за кадр — глубокая колонна воды
-    // недосходится и начинает «кипеть», выбрасывая частицы вверх.
-    // Подшаги при этом важнее итераций (связывают скорости с позициями).
+    // The threshold is strict: fewer than about 9 projections per frame and a deep column
+    // of water does not converge and starts to "boil", throwing particles upwards.
+    // Substeps matter more than iterations here (they tie the velocities to the positions).
     this.iterations = 3;
     this.substeps = 3;
-    // Мягкость ограничения плотности. При 3e-4 короткие тесты выглядели
-    // нормально, но длинная U-труба удерживала остаточный напор в несколько
-    // сантиметров: жидкость получалась заметно сжимаемой на масштабе всего
-    // контура. 1e-4 сводит уровни меньше чем до половины ряда частиц, не
-    // добавляя итераций и не меняя цену шага.
-    this.relax = 1.0e-4;      // CFM-релаксация, в долях типичной суммы градиентов
-    this.sor = 1.2;           // сверхрелаксация поправки позиции (>1.4 нестабильно)
-    this.maxCorrection = 0.35;// потолок поправки за итерацию, в долях dp
+    // The softness of the density constraint. At 3e-4 the short tests looked fine, but
+    // the long U-pipe held a residual head of several centimetres: the liquid came out
+    // noticeably compressible on the scale of the whole circuit. 1e-4 brings the levels
+    // together to less than half a particle row without adding iterations or changing
+    // the price of a step.
+    this.relax = 1.0e-4;      // CFM relaxation, in fractions of the typical sum of gradients
+    this.sor = 1.2;           // over-relaxation of the position correction (>1.4 is unstable)
+    this.maxCorrection = 0.35;// the ceiling on the correction per iteration, in fractions of dp
     /*
-     * Насколько жидкости позволено «тянуть» саму себя. 0 — давление только
-     * на сжатие (свободная поверхность гарантированно не слипается), но
-     * тогда разогнавшаяся струя не может стянуться по неразрывности и просто
-     * разрежается вместо того, чтобы сузиться.
+     * How much the liquid is allowed to "pull" on itself. 0 means pressure only under
+     * compression (a free surface is guaranteed not to stick to itself), but then a jet
+     * that has picked up speed cannot draw itself together by continuity and simply
+     * thins out instead of narrowing.
      */
     this.tensionLimit = 0;
-    // Узкий заполненный канал передаёт разрежение и согласует скорость всего
-    // столба. Эти три коэффициента включают такую проекцию автоматически;
-    // пустая труба частиц не содержит и потому сама не запускается.
+    // A narrow filled channel transmits rarefaction and matches the velocity of the whole
+    // column. These three coefficients switch such a projection on automatically; an empty
+    // pipe contains no particles and therefore does not start by itself.
     this.pipeTension = 0.06;
     this.pipeFlow = 1.0;
     this.pipeDrive = 1.0;
-    this.pipeDamping = 2.0;      // затухание остаточного тока у равновесия, 1/с
+    this.pipeDamping = 2.0;      // damping of the residual current near equilibrium, 1/s
     this.sCorrK = 1.0e-4;     // artificial pressure
-    this.sCorrDq = 0.25;      // в долях h
+    this.sCorrDq = 0.25;      // in fractions of h
     this.viscosity = 0.06;    // XSPH
     this.vorticity = 0.35;    // vorticity confinement
     /*
-     * Поверхностное натяжение. Оно же удерживает падающую струю: при 0.4
-     * струя разрежалась втрое (ρ падала до 0.28 от ρ0) и расползалась, при 5
-     * держит ρ~0.9 и сужается — как и положено по неразрывности. Свободную
-     * поверхность бассейна при этом не портит: ровность и дрейф не меняются,
-     * а капля в невесомости становится круглой (вытянутость 1.74 -> 1.13).
+     * Surface tension. It is also what holds a falling jet together: at 0.4 the jet thinned
+     * out threefold (rho dropped to 0.28 of rho0) and spread apart, while at 5 it holds
+     * rho~0.9 and narrows — as continuity requires. It does not spoil the free surface of
+     * the pool in doing so: the flatness and the drift do not change, and a droplet in
+     * weightlessness becomes round (elongation 1.74 -> 1.13).
      */
-    this.cohesion = 5.0;      // м/с² на соседа
-    this.curvature = 0.12;    // член кривизны Akinci
-    this.adhesion = 0.20;     // прилипание к стенкам
-    this.friction = 0.05;     // трение о стенку
-    this.foamRate = 5;        // скорость набора вспенивания
+    this.cohesion = 5.0;      // m/s² per neighbour
+    this.curvature = 0.12;    // the Akinci curvature term
+    this.adhesion = 0.20;     // sticking to the walls
+    this.friction = 0.05;     // friction against a wall
+    this.foamRate = 5;        // the rate at which foaming builds up
     this.buoyancy = BUOY_GAIN;
-    this.wetClimb = 8.0;      // сила линии контакта (ограничена долей g ниже)
-    this.maxSpeed = 26;       // м/с, страховочный кламп
-    this.drag = 0.02;         // сопротивление воздуха, 1/с
+    this.wetClimb = 8.0;      // the contact line force (limited to a fraction of g below)
+    this.maxSpeed = 26;       // m/s, a safety clamp
+    this.drag = 0.02;         // air drag, 1/s
 
     this.n = 0;
     var m = this.max;
 
-    // --- сетка соседей (размеры нужны до выделения памяти) ---
+    // --- the neighbour grid (the sizes are needed before allocating memory) ---
     this.cell = this.h;
     this.gnx = Math.max(1, Math.ceil(this.width / this.cell) + 2);
     this.gny = Math.max(1, Math.ceil(this.height / this.cell) + 4);
     var cells = this.gnx * this.gny + 1;
 
-    // Все массивы решателя выделяются из одной арены: в многопоточном режиме
-    // это общий SharedArrayBuffer, и воркеры работают с теми же данными.
+    // All the solver arrays are allocated from one arena: in multi-threaded mode this is
+    // a shared SharedArrayBuffer, and the workers operate on the very same data.
     var A = cfg.arena || new Arena(Fluid.arenaBytes(m, cells));
     this.arena = A;
     var f32 = function (k) { return A.f32(k); }, i32 = function (k) { return A.i32(k); };
 
     this.px = f32(m); this.py = f32(m);
-    this.qx = f32(m); this.qy = f32(m);          // предсказанные
+    this.qx = f32(m); this.qy = f32(m);          // the predicted ones
     this.vx = f32(m); this.vy = f32(m);
     this.dx = f32(m); this.dy = f32(m);
     this.rho = f32(m);
     this.lam = f32(m);
     this.omg = f32(m);
     this.nrmX = f32(m); this.nrmY = f32(m);
-    this.bd = f32(m);                 // граничная плотность
-    this.bg = f32(m);                 // её производная по расстоянию
+    this.bd = f32(m);                 // the boundary density
+    this.bg = f32(m);                 // its derivative with respect to distance
     this.bnx = f32(m); this.bny = f32(m);
     this.bdist = f32(m);
     this.confined = i32(m);
     this.foam = f32(m);
-    this.mat = i32(m);                // какая жидкость в этой частице
+    this.mat = i32(m);                // which liquid is in this particle
     /*
-     * Таблица свойств жидкостей лежит в той же общей памяти, что и частицы:
-     * рабочие потоки читают её напрямую, без пересылки.
+     * The table of liquid properties lies in the same shared memory as the particles:
+     * the worker threads read it directly, with no message passing.
      */
     this.matParams = f32(MAX_MAT * MAT_STRIDE);
 
     this.nbr = i32(m * MAXN);
     this.ncount = i32(m);
-    // Кэш на итерацию: коэффициент градиента ядра и готовое слагаемое
-    // artificial pressure. Позиции между двумя проходами одной итерации не
-    // меняются, поэтому второй проход не пересчитывает корень и ядро заново.
+    // A per-iteration cache: the kernel gradient coefficient and the ready-made artificial
+    // pressure term. The positions do not change between the two passes of one iteration,
+    // so the second pass does not recompute the root and the kernel from scratch.
     this.gmC = f32(m * MAXN);
     this.scC = f32(m * MAXN);
 
-    // буферы перестановки
+    // the permutation buffers
     this._sx = f32(m); this._sy = f32(m);
     this._sqx = f32(m); this._sqy = f32(m);
     this._svx = f32(m); this._svy = f32(m);
@@ -322,34 +322,34 @@
     this.perm = i32(m);
     this.cellOf = i32(m);
     /*
-     * Список пристеночных частиц. Каждый поток пишет в свой участок,
-     * начинающийся с его первого индекса: длина участка заведомо не больше
-     * числа частиц потока, поэтому пересечений быть не может.
+     * The list of near-wall particles. Each thread writes into its own section, starting
+     * at its first index: the length of a section is guaranteed to be no greater than the
+     * number of particles of that thread, so there can be no overlaps.
      */
     this.near = i32(m);
     /*
-     * Счётчики потоков разнесены на 64 байта (SLOT_STRIDE): если положить их
-     * подряд, все потоки будут писать в одну линию кэша, и каждая запись
-     * станет отбирать её у соседей — ложное разделение.
+     * The thread counters are spaced 64 bytes apart (SLOT_STRIDE): if they were placed
+     * back to back, all the threads would write into one cache line, and every write
+     * would take it away from the neighbours — false sharing.
      */
-    this.nearN = i32(MAX_SLOTS * SLOT_STRIDE);   // длина участка для потока
-    this.compAcc = f32(MAX_SLOTS * SLOT_STRIDE); // частичные суммы сжатия
+    this.nearN = i32(MAX_SLOTS * SLOT_STRIDE);   // the length of the section for a thread
+    this.compAcc = f32(MAX_SLOTS * SLOT_STRIDE); // partial sums of the compression
 
     this.gcount = i32(cells);
     this.gstart = i32(cells);
 
-    // --- константы ядер (2D!) ---
+    // --- the kernel constants (2D!) ---
     this.k6 = 4 / (Math.PI * Math.pow(this.h, 8));
     this.kSpiky = -30 / (Math.PI * Math.pow(this.h, 5));
     /*
-     * Градиент берём у Spiky, хотя корень и деление в нём — самая дорогая
-     * операция горячего цикла. Замена на градиент Poly6 (-6*k6*(h^2-r^2)^2 *
-     * r_vec) убирает и корень, и деление и даёт 21% скорости, но проверка
-     * показала цену: минимальное расстояние между соседями падает до 0.02*dp,
-     * то есть частицы слипаются в совпадающие пары, и столб воды разваливается.
-     * Причина общая для всех таких ядер: градиент вида «полином от r^2,
-     * умноженный на r_vec» обнуляется при r->0, и на малых расстояниях просто
-     * нет отталкивания. У Spiky множитель 1/r его сохраняет.
+     * The gradient is taken from Spiky, even though the root and the division in it are
+     * the most expensive operation of the hot loop. Replacing it with the Poly6 gradient
+     * (-6*k6*(h^2-r^2)^2 * r_vec) removes both the root and the division and gives 21% of
+     * speed, but a check showed the price: the minimum distance between neighbours drops
+     * to 0.02*dp, that is, the particles stick together into coincident pairs, and a
+     * column of water falls apart. The reason is common to all such kernels: a gradient of
+     * the form "a polynomial in r^2 multiplied by r_vec" vanishes as r->0, and at small
+     * distances there is simply no repulsion. In Spiky the 1/r factor preserves it.
      */
 
     this.rho0 = this.measureRestDensity();
@@ -366,22 +366,22 @@
   }
 
   /*
-   * Заполнить таблицу свойств жидкостей. Вызывается и при запуске, и когда
-   * пользователь двигает ползунки. Записи атомарности не требуют: значения
-   * меняются плавно, и один кадр со смешанным набором физически безобиден.
+   * Fill the table of liquid properties. Called both at start-up and when the user moves
+   * the sliders. The writes need no atomicity: the values change smoothly, and one frame
+   * with a mixed set is physically harmless.
    */
   /*
-   * Опора для выталкивающей силы — вес СРЕДИННОЙ жидкости, а не средний.
+   * The reference for the buoyancy force is the weight of the MEDIAN liquid, not the mean.
    *
-   * Среднее не годится: ртуть тяжелее воды в 13.6 раза и одна утаскивает
-   * его так далеко, что и масло, и вода оказываются легче опоры в пять раз
-   * и обе упираются в ограничитель — различие между ними пропадает, и слои
-   * встают в случайном порядке. Медиана к таким выбросам нечувствительна:
-   * при воде с маслом опорой станет одна из них, при чистой ртути — ртуть
-   * (и тогда она получает ровно g, как и должна одинокая жидкость).
+   * The mean will not do: mercury is 13.6 times heavier than water and on its own drags
+   * the mean so far that both oil and water turn out five times lighter than the
+   * reference and both hit the limiter — the difference between them vanishes, and the
+   * layers settle in a random order. The median is insensitive to such outliers: with
+   * water and oil the reference becomes one of them, and with pure mercury it becomes
+   * mercury (and then it gets exactly g, as a lone liquid should).
    *
-   * Считается по числу частиц каждой жидкости, поэтому это один проход и
-   * сортировка четырёх чисел.
+   * It is computed from the particle count of each liquid, so this is one pass plus
+   * sorting four numbers.
    */
   Fluid.prototype.updateAmbient = function () {
     var n = this.n, mat = this.mat, mp = this.matParams;
@@ -409,8 +409,8 @@
     this.materials = list;
     for (var i = 0; i < list.length && i < MAX_MAT; i++) {
       var m = list[i], o = i * MAT_STRIDE;
-      // вес относительно воды: >1 тонет, <1 всплывает. Хранится настоящий,
-      // усиление и ограничение накладываются уже в горячем цикле.
+      // the weight relative to water: >1 sinks, <1 floats up. The real one is stored,
+      // and the gain and the limiting are applied later in the hot loop.
       p[o + M_GSCALE] = m.density / REF_DENSITY;
       p[o + M_VISC] = m.visc;
       p[o + M_COH] = m.coh;
@@ -429,8 +429,8 @@
     return this.k6 * t * t * t;
   };
 
-  /* rho0 измеряется, а не задаётся: сумма ядра по идеальной гексагональной
-   * упаковке с шагом dp. Ядро и шаг частиц согласованы при любых dp/h. */
+  /* rho0 is measured rather than prescribed: the sum of the kernel over ideal hexagonal
+   * packing with spacing dp. The kernel and the particle spacing agree for any dp/h. */
   Fluid.prototype.measureRestDensity = function () {
     var s = 0, h = this.h, dp = this.dp, h2 = h * h;
     var rows = Math.ceil(h / (dp * SQRT3_2)) + 2;
@@ -446,8 +446,8 @@
     return s;
   };
 
-  /* Типичное sum_k |grad_k C_i|^2 на равновесной упаковке: делает
-   * CFM-релаксацию безразмерной долей, не зависящей от масштаба. */
+  /* The typical sum_k |grad_k C_i|^2 on equilibrium packing: it turns the CFM relaxation
+   * into a dimensionless fraction that does not depend on the scale. */
   Fluid.prototype.measureGradSumSq = function () {
     var h = this.h, dp = this.dp, ks = this.kSpiky;
     var rows = Math.ceil(h / (dp * SQRT3_2)) + 2;
@@ -479,14 +479,14 @@
   };
 
   /*
-   * На каком расстоянии от стенки лежит равновесный слой воды?
+   * At what distance from a wall does the equilibrium layer of water lie?
    *
-   * Считаем плотность частицы, стоящей на расстоянии d от плоской стенки:
-   * реальные соседи — полупространство гексагональной упаковки, плюс
-   * граничный член rho0*missing(d) вместо жидкости за стенкой. Ищем d,
-   * при котором сумма ровно rho0. Если взять это расстояние «на глаз»,
-   * каждая пристеночная частица получает систематическую ошибку плотности,
-   * решатель постоянно её «исправляет» и накачивает воду энергией.
+   * We compute the density of a particle standing at a distance d from a flat wall: the
+   * real neighbours are a half-space of hexagonal packing, plus the boundary term
+   * rho0*missing(d) in place of the liquid behind the wall. We look for the d at which
+   * the sum is exactly rho0. If this distance is taken by eye, every near-wall particle
+   * gets a systematic density error, the solver keeps "correcting" it and pumps the water
+   * full of energy.
    */
   Fluid.prototype.measureWallOffset = function () {
     var h = this.h, dp = this.dp, h2 = h * h, k6 = this.k6, rho0 = this.rho0;
@@ -494,9 +494,9 @@
     var rows = Math.ceil(h / s) + 2, cols = Math.ceil(h / dp) + 2;
     var self = this;
     function densityAt(d) {
-      // частица в начале координат, стенка на расстоянии d ниже (y = +d),
-      // жидкость заполняет полупространство y <= 0 слоями через s
-      var sum = k6 * h2 * h2 * h2;                 // собственный вклад
+      // the particle at the origin, the wall at a distance d below it (y = +d),
+      // the liquid fills the half-space y <= 0 in layers spaced by s
+      var sum = k6 * h2 * h2 * h2;                 // its own contribution
       for (var j = 0; j <= rows; j++) {
         var y = -j * s;
         var off = (j % 2) ? 0.5 : 0;
@@ -518,7 +518,7 @@
   };
 
   /* ------------------------------------------------------------------ */
-  /* Частицы                                                             */
+  /* Particles                                                           */
 
   Fluid.prototype.add = function (x, y, vx, vy, mat) {
     if (this.n >= this.max) return -1;
@@ -541,8 +541,8 @@
 
   Fluid.prototype.clear = function () { this.n = 0; };
 
-  /* Заполнить прямоугольник гексагональной упаковкой — той же, на которой
-   * измерена rho0, поэтому жидкость стартует ровно в равновесии. */
+  /* Fill a rectangle with hexagonal packing — the same one on which rho0 was measured,
+   * so the liquid starts exactly at equilibrium. */
   Fluid.prototype.fillRect = function (x0, y0, x1, y1, jitter, mat) {
     var dp = this.dp, dy = dp * SQRT3_2, row = 0;
     jitter = jitter === undefined ? 0.02 : jitter;
@@ -558,19 +558,19 @@
   };
 
   /* ------------------------------------------------------------------ */
-  /* Сетка: сортировка подсчётом + физическая перестановка частиц         */
+  /* The grid: counting sort + physical permutation of the particles          */
 
   /*
-   * Результат перестановки ВСЕГДА копируется обратно в исходные массивы.
+   * The result of the permutation is ALWAYS copied back into the original arrays.
    *
-   * Заманчиво вместо копирования просто поменять местами ссылки на буферы —
-   * это бесплатно. Но ссылки живут в объекте конкретного потока, а данные —
-   * общие. Стоит главному потоку сделать хоть один шаг самому (а он это
-   * делает, пока поднимается пул воркеров), и его ссылки разъезжаются с
-   * ссылками воркеров: одни пишут в один буфер, другие читают из другого.
-   * Ломается при этом через раз — за шаг перестановок несколько, и всё
-   * решает их чётность. Копирование стоит n*7*4 байт, единицы микросекунд,
-   * и снимает целый класс таких ошибок.
+   * It is tempting to simply swap the references to the buffers instead of copying —
+   * that is free. But the references live in the object of a particular thread, while the
+   * data is shared. Let the main thread take even one step by itself (and it does, while
+   * the worker pool is coming up), and its references drift apart from those of the
+   * workers: some write into one buffer, others read from another. And it breaks every
+   * other time — there are several permutations per step, and their parity decides
+   * everything. The copy costs n*7*4 bytes, a few microseconds, and it removes a whole
+   * class of such bugs.
    */
   Fluid.prototype.sortParticles = function () {
     var n = this.n, gnx = this.gnx, gny = this.gny, inv = 1 / this.cell;
@@ -591,7 +591,7 @@
     gs[nc] = sum;
     for (i = 0; i < n; i++) perm[gc[cellOf[i]]++] = i;
 
-    // физически переставляем — соседи оказываются рядом в памяти
+    // we permute them physically — neighbours end up next to each other in memory
     var sx = this._sx, sy = this._sy, sqx = this._sqx, sqy = this._sqy;
     var svx = this._svx, svy = this._svy, sf = this._sf, smt = this._smat;
     var px = this.px, py = this.py, vx = this.vx, vy = this.vy, fm = this.foam;
@@ -611,11 +611,11 @@
   };
 
   /*
-   * Поиск соседей по половине окрестности. Пара i–j проверяется один раз,
-   * а записывается в оба списка: это ровно вдвое меньше вычислений
-   * расстояния. Обходим ячейки по порядку; «вперёд» — это остаток своей
-   * ячейки, соседняя справа и три ячейки строкой ниже (они лежат в памяти
-   * подряд, поэтому берутся одним диапазоном).
+   * Neighbour search over half the neighbourhood. A pair i-j is checked once but written
+   * into both lists: that is exactly half as many distance computations. We walk the
+   * cells in order; "forward" means the remainder of our own cell, the neighbouring cell
+   * to the right and the three cells in the row below (they lie in memory back to back,
+   * so they are taken as a single range).
    */
   Fluid.prototype.findNeighbors = function () {
     var n = this.n, gnx = this.gnx, gny = this.gny;
@@ -631,7 +631,7 @@
         var c = cy * gnx + cx;
         var s = gs[c], e = gs[c + 1];
         if (s === e) continue;
-        // диапазон «вперёд» вне своей ячейки: правый сосед + три снизу
+        // the "forward" range outside our own cell: the right neighbour + three below
         var rs = (cx + 1 < gnx) ? gs[c + 1] : 0;
         var re = (cx + 1 < gnx) ? gs[c + 2] : 0;
         var bs = 0, be = 0;
@@ -674,10 +674,10 @@
   };
 
   /*
-   * Поиск соседей по диапазону частиц — для многопоточного режима.
-   * Окрестность обходится целиком (9 ячеек), а не наполовину: каждая частица
-   * пишет только в свой список, поэтому потоки не мешают друг другу. Работы
-   * вдвое больше, чем у симметричного варианта, но она делится между ядрами.
+   * Neighbour search by a range of particles — for the multi-threaded mode.
+   * The neighbourhood is walked in full (9 cells) rather than by halves: every particle
+   * writes only into its own list, so the threads do not disturb one another. There is
+   * twice as much work as in the symmetric variant, but it is split between the cores.
    */
   Fluid.prototype.findNeighborsRange = function (i0, i1) {
     var gnx = this.gnx, gny = this.gny, inv = 1 / this.cell;
@@ -708,9 +708,9 @@
   };
 
   /*
-   * Граничные величины: расстояние до стенки, нормаль и «недостающая»
-   * плотность. Полный проход делается раз в подшаг; внутри итераций позиции
-   * меняются, поэтому расстояние пересчитывается дешёвым проходом ниже.
+   * The boundary quantities: the distance to a wall, the normal and the "missing"
+   * density. The full pass is done once per substep; inside the iterations the positions
+   * change, so the distance is recomputed by the cheap pass below.
    */
   Fluid.prototype.phaseBoundaryFull = function (i0, i1, slot) {
     var solid = this.solid, p = this._probe;
@@ -729,18 +729,18 @@
       }
       return;
     }
-    // Полный проход: заодно собираем список тех, кто вообще может достать до
-    // стенки за серию итераций. Дальше работаем только с ними — в открытом
-    // бассейне это единицы процентов частиц. Свой участок списка каждый
-    // поток начинает со своего первого индекса, поэтому не мешает соседям.
+    // The full pass: at the same time we gather the list of those who can reach a wall at
+    // all over a series of iterations. Afterwards we work only with them — in an open pool
+    // that is a few per cent of the particles. Each thread starts its section of the list
+    // at its own first index, so it does not disturb its neighbours.
     var slack = h + this.dp, cnt = i0;
     for (i = i0; i < i1; i++) {
       d = solid.sample(qx[i], qy[i]);
       bdist[i] = d;
       confined[i] = 0;
-      // Жидкость внутри узкого канала может передавать разрежение. Ищем
-      // вторую стенку по нормали от ближайшей: у открытой поверхности бака
-      // её нет, а в трубе она находится с противоположной стороны канала.
+      // Liquid inside a narrow channel can transmit rarefaction. We look for the second
+      // wall along the normal from the nearest one: an open surface of a tank has none,
+      // while in a pipe it is found on the opposite side of the channel.
       var channelWidth = h * 4.0;
       if (d < channelWidth) {
         solid.probe(qx[i], qy[i], p);
@@ -762,8 +762,8 @@
     this.nearN[slot * SLOT_STRIDE] = cnt - i0;
   };
 
-  /* Быстрый пересчёт: только расстояние и граничная плотность, нормаль
-   * переиспользуется — она меняется медленно. */
+  /* A fast recompute: only the distance and the boundary density, the normal is reused —
+   * it changes slowly. */
   Fluid.prototype.phaseBoundaryFast = function (i0, slot) {
     var solid = this.solid;
     if (!solid) return;
@@ -783,7 +783,7 @@
   };
 
   /* ------------------------------------------------------------------ */
-  /* Шаг                                                                  */
+  /* The step                                                             */
 
   Fluid.prototype.step = function (dt) {
     if (this.n === 0) return;
@@ -792,7 +792,7 @@
     this._foamPass = true; this._foamDt = dt;
     this.updateAmbient();
     for (var s = 0; s < sub; s++) this.substep(h);
-    // силы второго порядка — раз в кадр, по спискам соседей последнего подшага
+    // the second order forces — once per frame, over the neighbour lists of the last substep
     var n = this.n;
     this.phaseForces1(0, n);
     this.phaseForces2(0, n, dt);
@@ -800,9 +800,9 @@
     this.projectPipeFlow(dt);
   };
 
-  /* Однопоточный подшаг: те же фазы, что и в многопоточном, но на всём
-   * диапазоне частиц сразу. Поиск соседей здесь симметричный — он вдвое
-   * дешевле, но пишет в оба списка пары и потому не делится между потоками. */
+  /* The single-threaded substep: the same phases as in the multi-threaded one, but over
+   * the whole range of particles at once. The neighbour search here is symmetric — it is
+   * twice as cheap, but it writes into both lists of a pair and so cannot be split. */
   Fluid.prototype.substep = function (dt) {
     var n = this.n;
     this.phasePredict(0, n, dt);
@@ -821,34 +821,33 @@
     this.phaseVelocity(0, n, dt);
   };
 
-  /* --- фазы: каждая работает на своём диапазоне [i0, i1) и пишет только
-   *     в ячейки своих частиц, поэтому потоки не пересекаются --- */
+  /* --- the phases: each works on its own range [i0, i1) and writes only
+   *     into the cells of its own particles, so the threads do not overlap --- */
 
   /*
-   * Предсказание положения + вес жидкости.
+   * Prediction of the position + the weight of the liquid.
    *
-   * Ограничение плотности держит РАВНОМЕРНЫЙ шаг частиц и про массу ничего
-   * не знает: давление, которое оно создаёт, подстраивается под то ускорение,
-   * которое к жидкости приложено. Поэтому вес вводится здесь — множителем к
-   * тяжести: тяжёлую жидкость тянет вниз сильнее, чем её поддерживает
-   * давление окружения, и она тонет; лёгкую — слабее, и она всплывает.
-   * Однородной жидкости это ничем не мешает: давление просто установится
-   * пропорционально меньшим или большим.
+   * The density constraint holds a UNIFORM particle spacing and knows nothing about mass:
+   * the pressure it creates adjusts to whatever acceleration is applied to the liquid. So
+   * the weight is introduced here — as a multiplier on gravity: a heavy liquid is pulled
+   * down harder than the pressure of the surroundings supports it, and it sinks; a light
+   * one is pulled less, and it floats up. This does not disturb a homogeneous liquid at
+   * all: the pressure simply settles proportionally lower or higher.
    *
-   * Важно, что сила приложена ко ВСЕМУ объёму. Пробовал считать честный
-   * локальный Архимед по соседям — он даёт верные числа лишь на границе
-   * раздела, а в глубине капли соседи свои и сила обнуляется: капля масла
-   * радиусом 28 см получала в среднем 0.07 м/с² вместо 0.9 и не всплывала.
+   * What matters is that the force is applied to the WHOLE volume. I tried computing an
+   * honest local Archimedes force over the neighbours — it gives the right numbers only
+   * at an interface, while deep inside a drop the neighbours are its own and the force
+   * cancels: a drop of oil of radius 28 cm averaged 0.07 m/s² instead of 0.9 and did not rise.
    *
-   * Опорой служит СРЕДНЯЯ плотность того, что налито, а не вода. Иначе
-   * чистая ртуть плескалась бы как на планете с четырёхкратной тяжестью:
-   * ускорение зависело бы от того, какую жидкость выбрали, хотя одна
-   * жидкость сама по себе обязана вести себя одинаково. С опорой на среднее
-   * однородная жидкость получает ровно g при любой плотности, а в смеси
-   * лёгкое всплывает и тяжёлое тонет — как и требуется.
+   * The reference is the MEAN density of what has been poured, not water. Otherwise pure
+   * mercury would slosh as though on a planet with four times the gravity: the
+   * acceleration would depend on which liquid was chosen, even though one liquid on its
+   * own is bound to behave the same. With the mean as the reference a homogeneous liquid
+   * gets exactly g at any density, while in a mixture the light floats up and the heavy
+   * sinks — just as required.
    *
-   * Множитель применяется только к погружённой жидкости: свободно летящая
-   * капля должна падать с обычным g, а не с четырёхкратным.
+   * The multiplier is applied only to submerged liquid: a freely flying droplet must fall
+   * with the ordinary g, not with four times it.
    */
   Fluid.prototype.phasePredict = function (i0, i1, dt) {
     var gx = this.gravityX, gy = this.gravityY, vmax = this.maxSpeed;
@@ -860,7 +859,7 @@
     for (var i = i0; i < i1; i++) {
       var o = mat[i] * MAT_STRIDE;
       var damp = Math.exp(-mp[o + M_DRAG] * dt);
-      // погружённость: 0 в полёте, 1 в толще жидкости
+      // submersion: 0 in flight, 1 in the body of the liquid
       var imm = (rho[i] * invRho0 - 0.6) * 2.86;
       if (imm < 0) imm = 0; else if (imm > 1) imm = 1;
       var gd = (mp[o + M_GSCALE] / amb - 1) * buoy;
@@ -877,8 +876,8 @@
     }
   };
 
-  /* Проход 1: плотность и лямбда; попутно кэшируем всё, что нужно проходу 2 —
-   * позиции между двумя проходами одной итерации не меняются. */
+  /* Pass 1: the density and lambda; along the way we cache everything pass 2 needs —
+   * the positions do not change between the two passes of one iteration. */
   Fluid.prototype.phaseDensity = function (i0, i1, iter, slot) {
     var qx = this.qx, qy = this.qy;
     var nbr = this.nbr, ncount = this.ncount;
@@ -895,12 +894,12 @@
     var totalC = 0, i, j, k;
 
     /*
-     * Ограничение чисто геометрическое: оно держит РАВНОМЕРНЫЙ шаг частиц и
-     * ничего не знает про массу. Так и надо — за разницу плотностей отвечает
-     * отдельная выталкивающая сила (см. phaseForces2), которая считает
-     * настоящий закон Архимеда по окружению частицы. Пробовал вместо этого
-     * завести обратную массу прямо в лямбду: у ртути работает, а у масла
-     * перепад плотностей всего 8%, и его съедает численное перемешивание.
+     * The constraint is purely geometric: it holds a UNIFORM particle spacing and knows
+     * nothing about mass. And that is right — the difference in densities is handled by a
+     * separate buoyancy force (see phaseForces2), which computes the real Archimedes law
+     * from the surroundings of a particle. I tried putting an inverse mass into lambda
+     * itself instead: it works for mercury, but for oil the density difference is only 8%,
+     * and numerical mixing eats it.
      */
     for (i = i0; i < i1; i++) {
       var cnt = ncount[i], base = i * MAXN;
@@ -931,15 +930,15 @@
       sumSq = (sumSq + sgx * sgx + sgy * sgy) * invRho0 * invRho0;
       var C = d * invRho0 - 1;
       if (iter === 0 && C > 0) totalC += C;
-      // разрежение тянет жидкость обратно, но не сильнее заданного предела:
-      // без ограничения свободная поверхность начинает слипаться сама к себе
+      // rarefaction pulls the liquid back, but no harder than the given limit:
+      // without the limit a free surface starts sticking to itself
       if (C < negLimit) C = negLimit;
       lam[i] = -C / (sumSq + eps);
     }
     if (iter === 0) this.compAcc[slot * SLOT_STRIDE] = totalC;
   };
 
-  /* Проход 2: поправка позиции — корней и ядер здесь уже нет. */
+  /* Pass 2: the position correction — there are no roots and no kernels left here. */
   Fluid.prototype.phaseDeltaP = function (i0, i1) {
     var qx = this.qx, qy = this.qy, lam = this.lam;
     var nbr = this.nbr, ncount = this.ncount;
@@ -977,12 +976,12 @@
   };
 
   /*
-   * Применение поправки + выталкивание из тел + удержание в домене.
+   * Applying the correction + pushing out of bodies + keeping inside the domain.
    *
-   * Сверхрелаксация: Якоби-итерация PBF недорелаксирована, множитель >1
-   * заметно ускоряет сходимость давления в глубокой воде. Поправка ограничена
-   * сверху: иначе одиночный сильный удар может протолкнуть частицу сквозь
-   * тонкую стенку за её середину, и наружу её вытолкнет с другой стороны.
+   * Over-relaxation: the Jacobi iteration of PBF is under-relaxed, and a multiplier >1
+   * noticeably speeds up the convergence of the pressure in deep water. The correction is
+   * bounded from above: otherwise a single strong impact can push a particle through a
+   * thin wall past its middle, and it would be pushed out on the other side.
    */
   Fluid.prototype.phaseApply = function (i0, i1, slot) {
     var qx = this.qx, qy = this.qy, dxA = this.dx, dyA = this.dy;
@@ -1024,7 +1023,7 @@
     }
   };
 
-  /* Марш по SDF вдоль отрезка: быстрая частица не проскочит стенку. */
+  /* A march along the SDF over a segment: a fast particle will not slip through a wall. */
   Fluid.prototype.phaseCCD = function (i0, i1) {
     var solid = this.solid, p = this._probe;
     var px = this.px, py = this.py, qx = this.qx, qy = this.qy;
@@ -1033,7 +1032,7 @@
       var ax = px[i], ay = py[i];
       var sx = qx[i] - ax, sy = qy[i] - ay;
       var len2 = sx * sx + sy * sy;
-      if (len2 < cell * cell) continue;      // короткий шаг — хватит проекции
+      if (len2 < cell * cell) continue;      // a short step — the projection is enough
       var steps = Math.ceil(Math.sqrt(len2) / (cell * 0.75));
       if (steps > 24) steps = 24;
       for (var s = 1; s <= steps; s++) {
@@ -1051,16 +1050,16 @@
   };
 
   /*
-   * Силы второго порядка: возврат завихрённости (Fedkiw), XSPH-вязкость и
-   * поверхностное натяжение по Akinci (когезия + член кривизны).
+   * The second order forces: vorticity confinement (Fedkiw), XSPH viscosity and
+   * surface tension after Akinci (cohesion + the curvature term).
    *
-   * Всё это раньше было четырьмя отдельными обходами списков соседей,
-   * которые считали одни и те же расстояния. Здесь их два: первый собирает
-   * величины, зависящие от соседей (завихрённость и нормаль поверхности),
-   * второй по ним считает силы. Скорости в обоих проходах только читаются,
-   * приращение копится отдельно — результат не зависит от порядка частиц.
+   * All of this used to be four separate walks over the neighbour lists, which computed
+   * the very same distances. Here there are two: the first gathers the quantities that
+   * depend on the neighbours (the vorticity and the surface normal), the second computes
+   * the forces from them. In both passes the velocities are only read, the increment is
+   * accumulated separately — the result does not depend on the order of the particles.
    */
-  /* Проход 1: завихрённость и нормаль свободной поверхности. */
+  /* Pass 1: the vorticity and the normal of the free surface. */
   Fluid.prototype.phaseForces1 = function (i0, i1) {
     var nbr = this.nbr, ncount = this.ncount;
     var px = this.px, py = this.py, vx = this.vx, vy = this.vy;
@@ -1080,7 +1079,7 @@
         r = Math.sqrt(r2);
         var t = hh - r;
         gm = kSpiky * t * t / r / (rho[j] || rho0);
-        // z-компонента ротора скорости
+        // the z component of the curl of the velocity
         w += (vx[j] - vxi) * (gm * ry) - (vy[j] - vyi) * (gm * rx);
         sx += gm * rx; sy += gm * ry;
       }
@@ -1089,8 +1088,8 @@
     }
   };
 
-  /* Проход 2: сами силы. Скорости только читаются, приращение копится
-   * отдельно — результат не зависит от порядка обхода частиц. */
+  /* Pass 2: the forces themselves. The velocities are only read, the increment is
+   * accumulated separately — the result does not depend on the order of the walk. */
   Fluid.prototype.phaseForces2 = function (i0, i1, dt) {
     var nbr = this.nbr, ncount = this.ncount;
     var px = this.px, py = this.py, vx = this.vx, vy = this.vy;
@@ -1121,32 +1120,32 @@
         var t2 = hh - r;
         gm = kSpiky * t2 * t2 / r;
 
-        // XSPH: сглаживание поля скоростей
+        // XSPH: smoothing of the velocity field
         var iw = wpoly / rhoj;
         wx += (vx[j] - vxi2) * iw; wy += (vy[j] - vyi2) * iw;
 
-        // градиент модуля завихрённости — направление N для конфайнмента
+        // the gradient of the magnitude of the vorticity — the direction N for the confinement
         if (vort > 0) {
           var gv = gm * (omg[j] < 0 ? -omg[j] : omg[j]) / rhoj;
           ex += gv * rx; ey += gv * ry;
         }
 
         /*
-         * Натяжение между парой. Своё со своим держится вдвое сильнее, чем
-         * с чужим (MIX_COHESION) — это и есть несмешиваемость: масло само
-         * собирается в масло, вода в воду, и слои разделяются. Механизм тот
-         * же, что в природе: межфазное натяжение ниже собственного.
+         * The tension between a pair. Like holds on to like twice as strongly as to the
+         * other (MIX_COHESION) — and this is immiscibility itself: oil gathers into oil,
+         * water into water, and the layers separate. The mechanism is the same as in
+         * nature: the interfacial tension is lower than the tension of each liquid.
          */
         var mj = mat[j], oj = mj * MAT_STRIDE;
         var mix = (mj === mi) ? 1 : MIX_COHESION;
         var coh = (cohI + mp[oj + M_COH]) * 0.5 * mix;
         var cur = (curI + mp[oj + M_CURV]) * 0.5 * mix;
 
-        // симметризация по плотности (Akinci): у поверхности сила не падает
+        // symmetrisation by density (Akinci): at a surface the force does not drop
         var K = 2 * rho0 / (rhoi + rhoj);
         if (coh > 0) {
           var q = r / hh;
-          var spl = 16 * q * q * (1 - q) * (1 - q);   // 0 при r=0 и r=h, max при h/2
+          var spl = 16 * q * q * (1 - q) * (1 - q);   // 0 at r=0 and r=h, max at h/2
           var fmag = -coh * spl * K / r;
           ax += fmag * rx; ay += fmag * ry;
         }
@@ -1168,7 +1167,7 @@
     }
   };
 
-  /* Применение накопленных приращений + трение о стенку и смачивание. */
+  /* Applying the accumulated increments + wall friction and wetting. */
   Fluid.prototype.phaseForcesApply = function (i0, i1, dt) {
     var vx = this.vx, vy = this.vy, dvx = this.dx, dvy = this.dy;
     var i;
@@ -1195,44 +1194,43 @@
 
       if (ad === 0 || d <= 0) continue;
 
-      // прижатие к стенке — оно отвечает за плёнку, но мениск не поднимает
+      // pressing against the wall — this is what the film is due to, but it lifts no meniscus
       var a = ad * w * w * g * dt * 0.35;
       vx[i] -= nx * a; vy[i] -= ny * a;
 
       /*
-       * Сила линии контакта — то, из-за чего и получается мениск.
+       * The contact line force — what the meniscus is actually due to.
        *
-       * Прижатие по нормали поднять воду не может: нормаль перпендикулярна
-       * стенке, а ограничение тут же возвращает частицу на равновесный
-       * отступ. Смачивание в природе держится на другом — на нескомпенсиро-
-       * ванном натяжении там, где свободная поверхность встречает стенку.
-       * Эта сила направлена ВДОЛЬ стенки и тем сильнее, чем острее краевой
-       * угол. Поэтому прикладываем её по касательной и только у самой линии
-       * контакта: частица должна быть и у стенки, и на свободной поверхности.
+       * Pressing along the normal cannot lift the water: the normal is perpendicular to
+       * the wall, and the constraint immediately returns the particle to the equilibrium
+       * offset. In nature wetting rests on something else — on the uncompensated tension
+       * where a free surface meets a wall. That force is directed ALONG the wall and is
+       * the stronger the sharper the contact angle. So we apply it tangentially and only
+       * right at the contact line: a particle has to be both at the wall and on the free
+       * surface.
        *
-       * Знак берём у коэффициента: >0 — жидкость смачивает и ползёт вверх
-       * (вода, масло), <0 — не смачивает и отступает вниз, давая выпуклый
-       * мениск и шарики (ртуть, краевой угол 140°).
+       * The sign is taken from the coefficient: >0 means the liquid wets and creeps
+       * upwards (water, oil), <0 means it does not wet and retreats downwards, giving a
+       * convex meniscus and beads (mercury, contact angle 140°).
        *
-       * Вес — КОЛОКОЛ по плотности, и это принципиально. Первая попытка
-       * брала «чем меньше соседей, тем сильнее» — то есть чем выше плёнка
-       * вскарабкалась, тем крепче её тянуло дальше. Обратная связь
-       * положительная: до порога не двигалось ничего, а за порогом вода
-       * уползала по стене на всю высоту сосуда. Колокол оставляет силу
-       * только там, где ей место — у самой линии контакта, где плотность
-       * промежуточная. Поднявшаяся плёнка из него выпадает, и подъём сам
-       * останавливается на равновесии.
+       * The weight is a BELL in the density, and this is essential. The first attempt took
+       * "the fewer the neighbours, the stronger" — that is, the higher the film had
+       * climbed, the harder it was pulled further. The feedback is positive: below the
+       * threshold nothing moved at all, and above it the water crawled up the wall for the
+       * whole height of the vessel. The bell leaves the force only where it belongs — right
+       * at the contact line, where the density is intermediate. A film that has risen falls
+       * out of it, and the climb stops at equilibrium on its own.
        */
       var q = rho[i] * invRho0;
       var surf = (q - 0.45) * (0.98 - q) * 14;
       if (surf <= 0) continue;
       if (surf > 1) surf = 1;
-      var sx = -ny, sy = nx;                 // касательная к стенке
-      if (sx * gx + sy * gy > 0) { sx = -sx; sy = -sy; }   // развернуть против тяжести
+      var sx = -ny, sy = nx;                 // the tangent to the wall
+      if (sx * gx + sy * gy > 0) { sx = -sx; sy = -sy; }   // turn it against gravity
       /*
-       * Предохранитель: подъёмная сила не может превысить тяжесть. Иначе
-       * равновесия нет в принципе — вода уползает по стене на всю высоту
-       * сосуда, что и наблюдалось при большом коэффициенте.
+       * A safety catch: the lifting force cannot exceed gravity. Otherwise there is no
+       * equilibrium in principle — the water crawls up the wall for the whole height of
+       * the vessel, which is exactly what was observed with a large coefficient.
        */
       var k = ad * surf * w * climb;
       if (k > 0.92) k = 0.92; else if (k < -0.92) k = -0.92;
@@ -1242,12 +1240,12 @@
   };
 
   /*
-   * В узкой заполненной трубе давление согласует скорость всего столба
-   * жидкости гораздо быстрее, чем локальные итерации PBF успевают передать
-   * импульс через десятки радиусов ядра. Проецируем только продольную
-   * составляющую скорости внутри каждого связного заполненного канала.
-   * Поперечное движение, вихри и вход/выход из трубы остаются у обычного
-   * решателя. Пустой канал частиц не содержит, поэтому самозапуска нет.
+   * In a narrow filled pipe the pressure matches the velocity of the whole column of
+   * liquid far faster than the local PBF iterations manage to transmit the momentum over
+   * dozens of kernel radii. We project only the longitudinal component of the velocity
+   * inside each connected filled channel. Transverse motion, eddies and the entry into
+   * and exit from the pipe are left to the ordinary solver. An empty channel contains no
+   * particles, so there is no self-starting.
    */
   Fluid.prototype.projectPipeFlow = function (dt) {
     var blend = this.pipeFlow;
@@ -1266,9 +1264,9 @@
     for (i = 0; i < n; i++) if (confined[i]) { anyConfined = true; break; }
     if (!anyConfined) return;
 
-    // Резервуары разделяются, если мысленно вынуть воду из узких каналов.
-    // Их верхняя частица даёт уровень свободной поверхности (координата y
-    // направлена вниз). Малые отдельные брызги ниже отфильтруются по размеру.
+    // The reservoirs separate if the water is mentally taken out of the narrow channels.
+    // Their topmost particle gives the level of the free surface (the y coordinate points
+    // downwards). Small separate splashes below are filtered out by size.
     var regionSurface = [], regionSize = [], regionId = 0;
     for (var rs = 0; rs < n; rs++) {
       if (confined[rs] || region[rs] >= 0) continue;
@@ -1286,9 +1284,9 @@
       regionSize[regionId] = rt;
       regionId++;
     }
-    // Уровень — первая широкая горизонтальная полоса компоненты. Обычный
-    // минимум y ошибочно принимал верхушку тонкой падающей струи за поверхность
-    // всего приёмного бака и почти обнулял доступный напор сифона.
+    // The level is the first wide horizontal band of a component. An ordinary minimum of y
+    // mistook the top of a thin falling jet for the surface of the whole receiving tank and
+    // brought the available head of the siphon almost to zero.
     var hist = this.scC;
     var LEVEL_BINS = Math.min(128, Math.floor(hist.length / Math.max(1, regionId)));
     hist.fill(0, 0, regionId * LEVEL_BINS);
@@ -1341,8 +1339,8 @@
           var ux = -p[1], uy = p[0];
           var align = ux * tx[i] + uy * ty[i];
           if (align < 0) { ux = -ux; uy = -uy; align = -align; }
-          // В прямоугольном колене касательные ортогональны. Там знак
-          // выбираем по направлению шага графа, то есть продолжаем путь.
+          // In a right-angled elbow the tangents are orthogonal. There we choose the sign
+          // by the direction of the graph step, that is, we continue the path.
           if (align < 0.2) {
             var ex = qx[j] - qx[i], ey = qy[j] - qy[i];
             if (ux * ex + uy * ey < 0) { ux = -ux; uy = -uy; }
@@ -1353,14 +1351,14 @@
         }
       }
 
-      // Маленькая капля между двумя стенками — ещё не гидравлический канал.
+      // A small drop between two walls is not a hydraulic channel yet.
       if (tail >= 12) {
         var ends = [];
         for (var aid in attachments) {
           var ae = attachments[aid];
-          // Резервуар должен быть заметно шире самой трубы. Небольшие карманы
-          // у внутреннего радиуса колена тоже формально «не зажаты» стенками,
-          // но это часть канала, а не отдельный бак с атмосферной поверхностью.
+          // A reservoir has to be noticeably wider than the pipe itself. Small pockets at
+          // the inner radius of an elbow are also formally "not squeezed" by walls, but
+          // they are part of the channel, not a separate tank with an atmospheric surface.
           if (regionSize[ae.id] >= 64) ends.push(ae);
         }
         if (ends.length > 2) {
@@ -1371,9 +1369,9 @@
           }
           ends = minEnd === maxEnd ? [minEnd] : [minEnd, maxEnd];
         }
-        // Одна и та же открытая масса воды по обе стороны канала — обычные
-        // сообщающиеся сосуды. Их базовый PBF уже решает корректно; специальная
-        // проекция нужна только сифону между двумя отдельными резервуарами.
+        // One and the same open mass of water on both sides of a channel means ordinary
+        // communicating vessels. The base PBF already solves those correctly; the special
+        // projection is needed only by a siphon between two separate reservoirs.
         if (ends.length !== 2) { component++; continue; }
 
         var flip = false, drive = 0, headDiff = 0;
@@ -1381,17 +1379,17 @@
           var ea = ends[0], eb = ends[1];
           var upper = regionSurface[ea.id] <= regionSurface[eb.id] ? ea : eb;
           var lower = upper === ea ? eb : ea;
-          // Сифон обязан иметь участок ВЫШЕ поверхности питающего бака.
-          // Иначе это обычная щель или нижняя соединительная труба, которой
-          // достаточно базового решателя давления.
+          // A siphon must have a section ABOVE the surface of the feeding tank.
+          // Otherwise it is an ordinary gap or a lower connecting pipe, for which the
+          // base pressure solver is enough.
           if (minPipeY >= regionSurface[upper.id] - this.dp * 0.5) {
             component++;
             continue;
           }
           flip = upper.orient < 0;
-          // Длина канала из площади его частиц: в типичной нарисованной
-          // трубе поперёк лежит около шести рядов. Ошибка здесь меняет лишь
-          // скорость установления потока, но не его направление и равновесие.
+          // The length of the channel from the area of its particles: in a typical drawn
+          // pipe there are about six rows across. An error here only changes the speed at
+          // which the flow settles, not its direction or its equilibrium.
           var pathLength = Math.max(this.h, tail * this.dp / 6);
           headDiff = regionSurface[lower.id] - regionSurface[upper.id];
           drive = this.gravityY * headDiff /
@@ -1403,9 +1401,9 @@
             i = queue[k]; tx[i] = -tx[i]; ty[i] = -ty[i];
           }
         }
-        // Вдали от равновесия потери уже возникают в обычном PBF и у стен.
-        // Дополнительное затухание нужно только когда напор меньше двух h:
-        // оно убирает численный вечный ток, не тормозя работающий сифон.
+        // Far from equilibrium the losses already arise in the ordinary PBF and at the walls.
+        // The extra damping is needed only when the head is less than two h: it removes the
+        // numerical perpetual current without slowing down a working siphon.
         var pipeLoss = headDiff < this.h * 0.6 ? this.pipeDamping : 0;
         var common = sumU / tail * Math.exp(-pipeLoss * dt) + drive * dt;
         if (tail > largest) {
@@ -1418,9 +1416,9 @@
           var du = (common - along) * blend;
           vx[i] += tx[i] * du; vy[i] += ty[i] * du;
         }
-        // Один слой жидкости у открытого конца получает ту же продольную
-        // скорость. Иначе частица становится «трубной» лишь на следующем
-        // шаге, а за этот кадр на входе успевает открыться кавитационный зазор.
+        // One layer of liquid at the open end gets the same longitudinal velocity.
+        // Otherwise a particle becomes a "pipe" one only on the next step, and during this
+        // frame a cavitation gap manages to open at the entrance.
         for (k = 0; k < tail; k++) {
           i = queue[k];
           var base2 = i * MAXN, cnt2 = ncount[i];
@@ -1445,9 +1443,9 @@
   };
 
   /*
-   * Диагностика вспенивания (Ihmsen et al. 2012, упрощённо):
-   * захваченный воздух — сумма относительных скоростей сближающихся соседей,
-   * умноженная на кинетическую энергию и дефицит плотности у поверхности.
+   * Diagnostics of foaming (Ihmsen et al. 2012, simplified):
+   * the trapped air is the sum of the relative velocities of approaching neighbours,
+   * multiplied by the kinetic energy and the density deficit at the surface.
    */
   Fluid.prototype.computeFoam = function (i0, i1, dt) {
     var nbr = this.nbr, ncount = this.ncount;
@@ -1455,8 +1453,8 @@
     var hh = this.h, hh2 = hh * hh, foam = this.foam, bdist = this.bdist;
     var mat = this.mat, mp = this.matParams;
     for (var i = i0; i < i1; i++) {
-      /* Пена своя у каждой жидкости: пивная стабилизирована белком и живёт
-       * секундами, водяная опадает за доли секунды, ртуть не пенится вовсе. */
+      /* Each liquid has its own foam: beer foam is stabilised by protein and lives for
+       * seconds, water foam collapses in fractions of a second, mercury does not foam at all. */
       var mo = mat[i] * MAT_STRIDE;
       var nrm = mp[mo + M_FOAM];
       var decay = Math.exp(-dt / mp[mo + M_FOAMLIFE]);
@@ -1474,16 +1472,16 @@
         var dv2 = dvx * dvx + dvy * dvy;
         if (dv2 < 1e-8) continue;
         var dv = Math.sqrt(dv2);
-        // (1 - v̂·x̂)/2: единица, когда частицы идут лоб в лоб
+        // (1 - v_hat·x_hat)/2: one when the particles go head-on
         var dot = (dvx * rx + dvy * ry) / (dv * r);
         ta += dv * (1 - dot) * 0.5 * (1 - r / hh);
       }
       var v2 = vxi * vxi + vyi * vyi;
       var ke = 0.5 * v2;
-      // Раздробленность: соседей мало — частица на кромке или в брызгах.
-      // Одного этого мало: у ровной падающей струи соседей тоже немного,
-      // а она остаётся прозрачной. Поэтому член работает только вместе с
-      // относительным движением ta — то есть когда струю реально рвёт.
+      // Fragmentation: few neighbours means a particle is on a rim or in spray.
+      // That alone is not enough: an even falling jet also has few neighbours, and it
+      // stays transparent. So the term works only together with the relative motion ta —
+      // that is, when the jet is really being torn apart.
       var frag = 1 - Math.min(1, nb / 8);
       var wall = (bdist[i] < hh * 0.7 && v2 > 6) ? Math.min(1, (v2 - 6) / 26) : 0;
       var gen = Math.min(1, ta / 12) * Math.min(1, ke / 4)
@@ -1521,8 +1519,8 @@
     return s / n;
   };
 
-  /* Есть ли частица ближе r к точке? По той же сетке соседей.
-   * После шага px == qx, поэтому сетка актуальна и для текущих позиций. */
+  /* Is there a particle closer than r to a point? Over the same neighbour grid.
+   * After a step px == qx, so the grid is current for the present positions too. */
   Fluid.prototype.hasParticleNear = function (x, y, r) {
     var inv = 1 / this.cell, gnx = this.gnx, gny = this.gny, gs = this.gstart;
     var px = this.px, py = this.py, r2 = r * r;
@@ -1542,9 +1540,9 @@
   };
 
   /*
-   * Убрать частицы, оказавшиеся внутри твёрдого тела. Нужно, когда стенку
-   * рисуют прямо по воде: иначе решатель выстреливает запертыми частицами
-   * наружу с огромной скоростью. Удаление читается как «стенка вытеснила воду».
+   * Remove the particles that ended up inside a solid body. This is needed when a wall is
+   * drawn straight over the water: otherwise the solver shoots the trapped particles out
+   * at an enormous speed. The removal reads as "the wall displaced the water".
    */
   Fluid.prototype.removeInside = function (margin) {
     var solid = this.solid;
@@ -1558,16 +1556,16 @@
   };
 
   /*
-   * «Рука» в воде: тащим жидкость за курсором.
+   * A "hand" in the water: we drag the liquid behind the cursor.
    *
-   * Раньше здесь прикладывалось небольшое ускорение — и толку не было:
-   * курсор проходит мимо частицы за пару кадров и успевает добавить ей
-   * считанные сантиметры в секунду. Правильная модель — прилипание к
-   * движущемуся телу: вода рядом с ним движется вместе с ним. Поэтому
-   * скорость подтягивается к скорости курсора с весом, спадающим от центра.
+   * There used to be a small acceleration applied here — and it was of no use: the cursor
+   * passes a particle in a couple of frames and manages to add a few centimetres per
+   * second to it. The right model is clinging to a moving body: the water next to it moves
+   * along with it. So the velocity is drawn towards the velocity of the cursor with a
+   * weight that falls off from the centre.
    *
-   * Отсюда же следует, что неподвижный курсор гасит течение — ровно как
-   * настоящее препятствие, опущенное в поток.
+   * From this it also follows that a still cursor damps the flow — exactly like a real
+   * obstacle lowered into a stream.
    */
   Fluid.prototype.applyStir = function (cx, cy, radius, tvx, tvy, blend) {
     var n = this.n, px = this.px, py = this.py, vx = this.vx, vy = this.vy;
@@ -1586,11 +1584,11 @@
 
   /* ------------------------------------------------------------------ */
   /*
-   * Emitter — кран. Струя выпускается не «сколько-то частиц в кадр», а
-   * рядами с равновесным шагом dp: точка выпуска едет вместе со струёй, и
-   * новый ряд рождается ровно тогда, когда предыдущий отошёл на расстояние
-   * между слоями. Иначе частицы сыплются друг в друга, плотность в месте
-   * рождения скачет в разы, и решатель разбрасывает их взрывом.
+   * Emitter — the tap. The jet is emitted not as "so many particles per frame" but in rows
+   * with the equilibrium spacing dp: the point of emission travels along with the jet, and
+   * a new row is born exactly when the previous one has moved off by the distance between
+   * the layers. Otherwise the particles pour into one another, the density at the place of
+   * birth jumps several times over, and the solver scatters them with an explosion.
    */
   function Emitter(fluid, cfg) {
     this.f = fluid;
@@ -1600,7 +1598,7 @@
     this.speed = cfg.speed !== undefined ? cfg.speed : 2.2;
     this.width = cfg.width !== undefined ? cfg.width : fluid.dp * 5;
     this.on = cfg.on !== undefined ? cfg.on : true;
-    this.mat = cfg.mat || 0;                     // что льём
+    this.mat = cfg.mat || 0;                     // what we pour
     this.acc = 0;
     this.row = 0;
   }
@@ -1612,15 +1610,15 @@
     var dp = f.dp, rowGap = dp * SQRT3_2;
     var dl = Math.sqrt(this.dirX * this.dirX + this.dirY * this.dirY) || 1;
     var dx = this.dirX / dl, dy = this.dirY / dl;
-    var tx = -dy, ty = dx;                       // поперёк струи
+    var tx = -dy, ty = dx;                       // across the jet
     this.acc += this.speed * dt;
     var made = 0;
     var guard = 0;
     while (this.acc >= rowGap && f.n < f.max && guard++ < 8) {
       this.acc -= rowGap;
       this.row++;
-      // ряд отодвигаем назад на пройденное с момента рождения расстояние,
-      // чтобы струя была сплошной, а не пульсировала пачками
+      // we move the row back by the distance covered since its birth,
+      // so that the jet is continuous instead of pulsing in packs
       var back = this.acc;
       var cols = Math.max(1, Math.floor(this.width / dp));
       var off = (this.row % 2) ? 0.5 : 0;
@@ -1635,17 +1633,17 @@
         made++;
       }
     }
-    if (this.acc > rowGap * 8) this.acc = 0;     // страховка от накопления
+    if (this.acc > rowGap * 8) this.acc = 0;     // insurance against accumulation
     return made;
   };
 
   /* ------------------------------------------------------------------ */
   /*
-   * Diffuse — брызги, пена и пузырьки (Ihmsen et al. 2012).
-   * Тип частицы определяется локальной плотностью воды вокруг неё:
-   *   spray  — почти нет воды: свободный полёт, гравитация и трение о воздух
-   *   foam   — на поверхности: плывёт с водой, быстро тает
-   *   bubble — внутри воды: всплывает (Архимед) с сопротивлением
+   * Diffuse — spray, foam and bubbles (Ihmsen et al. 2012).
+   * The type of a particle is decided by the local density of water around it:
+   *   spray  — almost no water: free flight, gravity and air friction
+   *   foam   — on the surface: floats along with the water, melts fast
+   *   bubble — inside the water: floats up (Archimedes) with drag
    */
   function Diffuse(fluid, maxCount) {
     this.f = fluid;
@@ -1658,17 +1656,17 @@
     this.life0 = new Float32Array(m);
     this.type = new Uint8Array(m);
     this.size = new Float32Array(m);
-    this.mat = new Uint8Array(m);     // из какой жидкости брызга — для цвета
+    this.mat = new Uint8Array(m);     // which liquid a splash came from — for the colour
     this.rate = 1.0;
     this.buoyancy = 5.5;
-    this.dragCoef = 4.0;      // связь пузырька с течением воды
+    this.dragCoef = 4.0;      // the coupling of a bubble to the flow of the water
     /*
-     * Сопротивление воздуха для брызг — квадратичное по скорости и обратно
-     * пропорциональное размеру капли, как у настоящего шарика:
-     *   a = (3 rho_воздух C_d) / (4 rho_вода d) * v^2
-     * Отсюда мелкие капли гаснут за доли секунды и оседают рядом со
-     * всплеском, а крупные летят далеко. С линейным трением, которое было
-     * раньше, все брызги одинаково простреливали пол-экрана.
+     * The air drag for spray is quadratic in the velocity and inversely proportional to
+     * the size of a droplet, as it is for a real sphere:
+     *   a = (3 rho_air C_d) / (4 rho_water d) * v^2
+     * Hence small droplets die out in fractions of a second and settle next to the splash,
+     * while large ones fly far. With the linear friction that used to be here, all the
+     * spray shot halfway across the screen alike.
      */
     this.airDrag = 0.32;
     this._probe = [0, 0];
@@ -1712,8 +1710,8 @@
         var a = Math.random() * Math.PI * 2;
         var r = Math.sqrt(Math.random()) * dp * 1.1;
         var sp = 0.2 + Math.random() * 0.7;
-        // размер по квадрату случайной величины: мелких капель много,
-        // крупных единицы — как в настоящем распаде струи
+        // the size goes by the square of a random value: there are many small droplets
+        // and only a few large ones — as in the real break-up of a jet
         var u = Math.random();
         this.spawn(f.px[i] + Math.cos(a) * r, f.py[i] + Math.sin(a) * r,
                    f.vx[i] * 0.85 + Math.cos(a) * sp, f.vy[i] * 0.85 + Math.sin(a) * sp,
@@ -1758,7 +1756,7 @@
       var ratio = dens / rho0;
 
       var vxi = this.vx[i], vyi = this.vy[i];
-      if (ratio < 0.3) {                       // БРЫЗГИ
+      if (ratio < 0.3) {                       // SPRAY
         this.type[i] = 0;
         vxi += gx * dt; vyi += gy * dt;
         var sp2 = vxi * vxi + vyi * vyi;
@@ -1767,11 +1765,11 @@
           if (dec > 0.85) dec = 0.85;
           vxi -= vxi * dec; vyi -= vyi * dec;
         }
-      } else if (ratio < 0.85) {               // ПЕНА
+      } else if (ratio < 0.85) {               // FOAM
         this.type[i] = 1;
         vxi = avx; vyi = avy;
         this.life[i] -= dt * 0.5;
-      } else {                                 // ПУЗЫРЬКИ
+      } else {                                 // BUBBLES
         this.type[i] = 2;
         vxi += ((avx - vxi) * this.dragCoef - gx * this.buoyancy) * dt;
         vyi += ((avy - vyi) * this.dragCoef - gy * this.buoyancy) * dt;

@@ -1,7 +1,7 @@
 /*
- * Бенчмарк. Берём МИНИМУМ по раундам, а не среднее: минимум — это оценка
- * времени без помех со стороны системы, и он повторяется от запуска к
- * запуску, тогда как среднее гуляет в полтора-два раза.
+ * Benchmark. We take the MINIMUM over the rounds, not the mean: the minimum is an
+ * estimate of the time without interference from the system, and it repeats from run
+ * to run, whereas the mean wanders by a factor of one and a half to two.
  *
  *   node test/bench.js
  */
@@ -12,7 +12,7 @@ function scene(dp, nSteps) {
   var W = 8, H = 4.5, cell = 0.025;
   var s = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
   s.addBorder(3);
-  s.paintRect(4.6, 2.6, 8.0, 2.75, 1);     // уступ, чтобы поток был неоднородным
+  s.paintRect(4.6, 2.6, 8.0, 2.75, 1);     // a ledge, to make the flow non-uniform
   s.rebuild();
   var f = new WS.Fluid({ width: W, height: H, spacing: dp, maxParticles: 30000, solid: s });
   var d = new WS.Diffuse(f, 14000);
@@ -32,53 +32,53 @@ function bench(label, fn, rounds, iters) {
   }
   all.sort(function (a, b) { return a - b; });
   var med = all[all.length >> 1];
-  console.log('  ' + label.padEnd(26) + best.toFixed(3) + ' мс  (медиана ' +
-              med.toFixed(3) + ', разброс ' + ((med / best - 1) * 100).toFixed(0) + '%)');
+  console.log('  ' + label.padEnd(26) + best.toFixed(3) + ' ms  (median ' +
+              med.toFixed(3) + ', spread ' + ((med / best - 1) * 100).toFixed(0) + '%)');
   return best;
 }
 
-console.log('\nразбор шага по частям');
+console.log('\nbreakdown of the step by parts');
 var sc = scene(0.045, 150);
 var f = sc.f, d = sc.d;
-console.log('  частиц: ' + f.n + ', соседей в среднем ' +
+console.log('  particles: ' + f.n + ', neighbours on average ' +
   (function () { var a = 0; for (var i = 0; i < f.n; i++) a += f.ncount[i]; return (a / f.n).toFixed(1); })());
 
 var N = f.n;
 var sort = bench('sortParticles', function () { f.sortParticles(); }, 8, 200);
-var nbr = bench('findNeighbors (симм.)', function () { f.findNeighbors(); }, 8, 200);
-bench('findNeighbors (диапаз.)', function () { f.findNeighborsRange(0, N); }, 8, 200);
-var bnd = bench('граница', function () { f.phaseBoundaryFull(0, N, 0); }, 8, 200);
-var so = bench('силы 2-го порядка', function () {
+var nbr = bench('findNeighbors (symm.)', function () { f.findNeighbors(); }, 8, 200);
+bench('findNeighbors (range)', function () { f.findNeighborsRange(0, N); }, 8, 200);
+var bnd = bench('boundary', function () { f.phaseBoundaryFull(0, N, 0); }, 8, 200);
+var so = bench('2nd order forces', function () {
   f.phaseForces1(0, N); f.phaseForces2(0, N, 1 / 60); f.phaseForcesApply(0, N, 1 / 60);
 }, 8, 200);
 var fo = bench('computeFoam', function () { f.computeFoam(0, N, 1 / 60); }, 8, 200);
-var proj = bench('плотность+поправка', function () {
+var proj = bench('density+correction', function () {
   f.phaseDensity(0, N, 1, 0); f.phaseDeltaP(0, N); f.phaseApply(0, N, 0);
 }, 8, 200);
-var full = bench('ПОЛНЫЙ step', function () { f.step(1 / 60); }, 8, 120);
-var dif = bench('брызги (' + d.n + ' шт)', function () { d.step(1 / 60); }, 8, 120);
+var full = bench('FULL step', function () { f.step(1 / 60); }, 8, 120);
+var dif = bench('spray (' + d.n + ' pcs)', function () { d.step(1 / 60); }, 8, 120);
 
 var perSub = sort + nbr + bnd;
 var iterMs = (full - f.substeps * perSub - so - fo) / (f.substeps * f.iterations);
 console.log('');
-console.log('  подшаги (сорт+соседи+граница) x' + f.substeps + ' = ' + (f.substeps * perSub).toFixed(2) + ' мс');
-console.log('  ' + (f.substeps * f.iterations) + ' итераций решателя = ' +
-            (full - f.substeps * perSub - so - fo).toFixed(2) + ' мс (' + iterMs.toFixed(3) + ' на итерацию)');
-console.log('  силы 2-го порядка + пена = ' + (so + fo).toFixed(2) + ' мс');
+console.log('  substeps (sort+neighbours+boundary) x' + f.substeps + ' = ' + (f.substeps * perSub).toFixed(2) + ' ms');
+console.log('  ' + (f.substeps * f.iterations) + ' solver iterations = ' +
+            (full - f.substeps * perSub - so - fo).toFixed(2) + ' ms (' + iterMs.toFixed(3) + ' per iteration)');
+console.log('  2nd order forces + foam = ' + (so + fo).toFixed(2) + ' ms');
 console.log('');
-console.log('  ИТОГО ' + (full / f.n * 1000).toFixed(2) + ' мкс на частицу');
-console.log('  в 12 мс физики влезает ' + Math.round(12 / full * f.n) + ' частиц');
+console.log('  TOTAL ' + (full / f.n * 1000).toFixed(2) + ' us per particle');
+console.log('  ' + Math.round(12 / full * f.n) + ' particles fit into 12 ms of physics');
 
-// Сравнивать можно только числа ИЗ ОДНОГО запуска: между запусками загрузка
-// машины меняет абсолютные значения в полтора-два раза.
-console.log('\nмасштабирование по числу частиц');
-sc = f = d = null;                       // отпускаем разбор, чтобы не мешал кэшу
+// Only numbers FROM THE SAME run may be compared: between runs the load on the
+// machine changes the absolute values by a factor of one and a half to two.
+console.log('\nscaling with the number of particles');
+sc = f = d = null;                       // release the breakdown so it does not disturb the cache
 [0.060, 0.045, 0.036].forEach(function (dp) {
   var s2 = scene(dp, 120);
   var ff = s2.f, n = ff.n;
   var ms = bench('dp=' + (dp * 160).toFixed(1) + 'px, n=' + n,
                  function () { ff.step(1 / 60); }, 6, 100);
-  console.log('       -> ' + (ms / n * 1000).toFixed(2) + ' мкс/частицу, ' +
-              Math.round(12 / ms * n) + ' частиц в 12 мс');
+  console.log('       -> ' + (ms / n * 1000).toFixed(2) + ' us/particle, ' +
+              Math.round(12 / ms * n) + ' particles in 12 ms');
   s2 = ff = null;
 });

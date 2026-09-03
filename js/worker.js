@@ -1,9 +1,9 @@
 /*
- * worker.js — рабочий поток физики.
+ * worker.js — a physics worker thread.
  *
- * Ничего не решает сам: получает от главного потока общую память, собирает
- * над ней свой экземпляр решателя (данные те же самые, копирования нет) и
- * уходит в цикл «ждать команду — посчитать свою долю частиц».
+ * It decides nothing on its own: it takes the shared memory from the main thread,
+ * builds its own solver instance over it (same data, no copying) and goes into
+ * a loop of "wait for a command — compute your share of the particles".
  */
 'use strict';
 

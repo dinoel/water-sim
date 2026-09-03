@@ -1,8 +1,8 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Симулятор воды — PBF</title>
+<title>Water simulator — PBF</title>
 <style>
   :root {
     --bg: #07090d;
@@ -30,7 +30,7 @@
   #c { background: #05070a; }
   #cursor { pointer-events: none; }
 
-  /* ---- панель ---- */
+  /* ---- panel ---- */
   #ui {
     position: absolute; top: 12px; left: 12px; width: 244px;
     background: var(--panel); backdrop-filter: blur(14px);
@@ -131,198 +131,198 @@
     <canvas id="cursor"></canvas>
 
     <div id="ui">
-      <h1>Симулятор воды</h1>
+      <h1>Water simulator</h1>
 
-      <h2>Инструмент</h2>
+      <h2>Tool</h2>
       <div class="row">
-        <button data-tool="wall">Стена <kbd>1</kbd></button>
-        <button data-tool="erase">Ластик <kbd>2</kbd></button>
-        <button data-tool="water">Налить <kbd>3</kbd></button>
-        <button data-tool="tap">Кран <kbd>4</kbd></button>
-        <button data-tool="push">Толкать <kbd>5</kbd></button>
-        <button data-tool="prime">Сифон <kbd>6</kbd></button>
-        <button id="btnHelp">Справка</button>
+        <button data-tool="wall">Wall <kbd>1</kbd></button>
+        <button data-tool="erase">Eraser <kbd>2</kbd></button>
+        <button data-tool="water">Pour <kbd>3</kbd></button>
+        <button data-tool="tap">Tap <kbd>4</kbd></button>
+        <button data-tool="push">Push <kbd>5</kbd></button>
+        <button data-tool="prime">Siphon <kbd>6</kbd></button>
+        <button id="btnHelp">Help</button>
       </div>
-      <h2>Жидкость <span id="matNote"></span></h2>
+      <h2>Liquid <span id="matNote"></span></h2>
       <div class="row two">
-        <button data-mat="0" class="on">Вода</button>
-        <button data-mat="1">Масло</button>
-        <button data-mat="2">Пиво</button>
-        <button data-mat="3">Ртуть</button>
+        <button data-mat="0" class="on">Water</button>
+        <button data-mat="1">Oil</button>
+        <button data-mat="2">Beer</button>
+        <button data-mat="3">Mercury</button>
       </div>
       <p class="hintline" id="matDesc"></p>
 
-      <label>Кисть <span id="sBrushv">26</span>
+      <label>Brush <span id="sBrushv">26</span>
         <input type="range" id="sBrush" min="6" max="90" step="1" value="26"></label>
-      <label>Сила «Толкать» <span id="sStirv">0.50</span>
+      <label>Push force <span id="sStirv">0.50</span>
         <input type="range" id="sStir" min="0.05" max="0.9" step="0.05"></label>
 
-      <h2>Сцена</h2>
+      <h2>Scene</h2>
       <div class="row">
-        <button data-scene="empty">Пусто</button>
-        <button data-scene="bowl">Чаша</button>
-        <button data-scene="waterfall">Каскад</button>
-        <button data-scene="funnel">Воронка</button>
-        <button data-scene="steps">Ступени</button>
-        <button data-scene="dam" data-water="1">Плотина</button>
-        <button data-scene="siphon" data-water="1">Сифон</button>
+        <button data-scene="empty">Empty</button>
+        <button data-scene="bowl">Bowl</button>
+        <button data-scene="waterfall">Cascade</button>
+        <button data-scene="funnel">Funnel</button>
+        <button data-scene="steps">Steps</button>
+        <button data-scene="dam" data-water="1">Dam</button>
+        <button data-scene="siphon" data-water="1">Siphon</button>
       </div>
-      <label>Скорость времени <span id="sSpeedv">1.00</span>
+      <label>Time speed <span id="sSpeedv">1.00</span>
         <input type="range" id="sSpeed" min="0.05" max="3" step="0.05"></label>
-      <p class="hintline">Ниже 1× — плавная замедленная съёмка всей физики,
-        включая кран и брызги. Ускорение выше 1× упирается в машину.</p>
+      <p class="hintline">Below 1× — smooth slow motion of all the physics,
+        the tap and the spray included. Speeding up past 1× runs into the machine.</p>
 
       <div class="row two" style="margin-top:5px">
-        <button id="btnPause">❚❚ Пауза</button>
-        <button id="btnClear">Слить всю</button>
-        <button id="btnTap">Кран вкл</button>
-        <button id="btnDrain">Слить половину</button>
+        <button id="btnPause">❚❚ Pause</button>
+        <button id="btnClear">Drain all</button>
+        <button id="btnTap">Tap on</button>
+        <button id="btnDrain">Drain half</button>
       </div>
-      <label style="margin-top:9px">Потоков физики <span id="threadsNote"></span>
+      <label style="margin-top:9px">Physics threads <span id="threadsNote"></span>
         <select id="threads">
-          <option value="1">1 — без распараллеливания</option>
+          <option value="1">1 — no parallelism</option>
           <option value="2">2</option>
-          <option value="3" selected>3 — обычно оптимум</option>
+          <option value="3" selected>3 — usually the sweet spot</option>
           <option value="4">4</option>
           <option value="6">6</option>
           <option value="8">8</option>
         </select>
       </label>
-      <label style="margin-top:9px">Качество
+      <label style="margin-top:9px">Quality
         <select id="quality">
-          <option value="low">Низкое — крупные частицы</option>
-          <option value="medium">Среднее</option>
-          <option value="high">Высокое — мелкие частицы</option>
+          <option value="low">Low — coarse particles</option>
+          <option value="medium">Medium</option>
+          <option value="high">High — fine particles</option>
         </select>
       </label>
-      <label style="margin-top:9px">Графика
+      <label style="margin-top:9px">Graphics
         <select id="graphics">
-          <option value="simple" selected>Просто — только физика</option>
-          <option value="pretty">Красиво — полный рендер</option>
+          <option value="simple" selected>Simple — physics only</option>
+          <option value="pretty">Pretty — full render</option>
         </select>
       </label>
 
-      <h2>Физика</h2>
-      <label>Гравитация, м/с² <span id="sGravv">9.81</span>
+      <h2>Physics</h2>
+      <label>Gravity, m/s² <span id="sGravv">9.81</span>
         <input type="range" id="sGrav" min="0" max="25" step="0.1"></label>
-      <p class="hintline">Вязкость, натяжение, смачивание и пена относятся
-        к <b>выбранной жидкости</b>.</p>
-      <label>Вязкость <span id="sViscv">0.06</span>
+      <p class="hintline">Viscosity, tension, wetting and foam belong
+        to the <b>selected liquid</b>.</p>
+      <label>Viscosity <span id="sViscv">0.06</span>
         <input type="range" id="sVisc" min="0" max="0.9" step="0.01"></label>
-      <label>Поверхностное натяжение <span id="sTensv">5.00</span>
+      <label>Surface tension <span id="sTensv">5.00</span>
         <input type="range" id="sTens" min="0" max="40" step="0.5"></label>
-      <label>Смачивание стенок <span id="sAdhv">0.20</span>
+      <label>Wall wetting <span id="sAdhv">0.20</span>
         <input type="range" id="sAdh" min="-0.8" max="1" step="0.02"></label>
-      <label>Завихрённость <span id="sVortv">0.35</span>
+      <label>Vorticity <span id="sVortv">0.35</span>
         <input type="range" id="sVort" min="0" max="1.2" step="0.02"></label>
-      <label>Расслоение жидкостей <span id="sBuoyv">4.00</span>
+      <label>Liquid stratification <span id="sBuoyv">4.00</span>
         <input type="range" id="sBuoy" min="0" max="10" step="0.25"></label>
-      <label>Образование пены <span id="sFoamGenv">5.00</span>
+      <label>Foam generation <span id="sFoamGenv">5.00</span>
         <input type="range" id="sFoamGen" min="0" max="16" step="0.25"></label>
-      <label>Брызги и пузырьки <span id="sSprayv">1.00</span>
+      <label>Spray and bubbles <span id="sSprayv">1.00</span>
         <input type="range" id="sSpray" min="0" max="3" step="0.05"></label>
-      <label>Сопротивление воздуха <span id="sAirv">0.32</span>
+      <label>Air drag <span id="sAirv">0.32</span>
         <input type="range" id="sAir" min="0" max="1.5" step="0.02"></label>
 
-      <h2>Кран</h2>
-      <label>Напор, м/с <span id="sFlowv">2.40</span>
+      <h2>Tap</h2>
+      <label>Head, m/s <span id="sFlowv">2.40</span>
         <input type="range" id="sFlow" min="0.3" max="9" step="0.1"></label>
-      <label>Диаметр струи, м <span id="sWidev">0.26</span>
+      <label>Jet diameter, m <span id="sWidev">0.26</span>
         <input type="range" id="sWide" min="0.04" max="1.2" step="0.01"></label>
 
       <div id="renderControls">
-      <h2>Вид воды</h2>
-      <label>Толщина бака, м <span id="sDepthv">1.10</span>
+      <h2>Water look</h2>
+      <label>Tank thickness, m <span id="sDepthv">1.10</span>
         <input type="range" id="sDepth" min="0.05" max="4" step="0.05"></label>
-      <label>Поглощение света <span id="sAbsv">1.00</span>
+      <label>Light absorption <span id="sAbsv">1.00</span>
         <input type="range" id="sAbs" min="0" max="4" step="0.05"></label>
-      <label>Мутность (рассеяние) <span id="sScatv">1.00</span>
+      <label>Turbidity (scattering) <span id="sScatv">1.00</span>
         <input type="range" id="sScat" min="0" max="6" step="0.05"></label>
-      <label>Преломление <span id="sRefrv">22.00</span>
+      <label>Refraction <span id="sRefrv">22.00</span>
         <input type="range" id="sRefr" min="0" max="70" step="1"></label>
-      <label>Рельеф поверхности <span id="sHeightv">1.60</span>
+      <label>Surface relief <span id="sHeightv">1.60</span>
         <input type="range" id="sHeight" min="0.1" max="6" step="0.05"></label>
-      <label>Пена в кадре <span id="sFoamv">1.00</span>
+      <label>Foam in frame <span id="sFoamv">1.00</span>
         <input type="range" id="sFoam" min="0" max="3" step="0.05"></label>
-      <label>Смаз по скорости <span id="sStretchv">0.22</span>
+      <label>Velocity smear <span id="sStretchv">0.22</span>
         <input type="range" id="sStretch" min="0" max="0.6" step="0.01"></label>
-      <label>Размытие сквозь толщу <span id="sBlurv">14.00</span>
+      <label>Blur through the body <span id="sBlurv">14.00</span>
         <input type="range" id="sBlur" min="0" max="60" step="1"></label>
-      <label>Блик <span id="sSpecv">0.85</span>
+      <label>Highlight <span id="sSpecv">0.85</span>
         <input type="range" id="sSpec" min="0" max="3" step="0.05"></label>
-      <label>Сглаживание <span id="sSmoothv">1.00</span>
+      <label>Smoothing <span id="sSmoothv">1.00</span>
         <input type="range" id="sSmooth" min="0" max="4" step="1"></label>
-      <label>Капиллярная рябь <span id="sRipplev">0.30</span>
+      <label>Capillary ripple <span id="sRipplev">0.30</span>
         <input type="range" id="sRipple" min="0" max="1.2" step="0.02"></label>
 
-      <h2>Свет и съёмка</h2>
-      <p class="hintline">Источник — рассеиватель <b>позади</b> аквариума,
-        светящий в камеру. Так снимают жидкости: свет идёт сквозь толщу, и
-        цвет воды рождается поглощением по пути к зрителю.</p>
-      <label>Задняя панель <span id="sBackv">0.95</span>
+      <h2>Light and camera</h2>
+      <p class="hintline">The source is a diffuser <b>behind</b> the tank,
+        shining into the camera. That is how liquids are shot: the light goes
+        through the body, and the colour of the water is born of absorption on the way to the viewer.</p>
+      <label>Back panel <span id="sBackv">0.95</span>
         <input type="range" id="sBack" min="0" max="2.5" step="0.05"></label>
-      <label>Подсветка спереди <span id="sFillv">3.20</span>
+      <label>Front fill <span id="sFillv">3.20</span>
         <input type="range" id="sFill" min="0" max="10" step="0.1"></label>
-      <label>Выдержка <span id="sExpv">1.25</span>
+      <label>Exposure <span id="sExpv">1.25</span>
         <input type="range" id="sExp" min="0.3" max="3" step="0.05"></label>
-      <label>Ореол света <span id="sBloomv">0.80</span>
+      <label>Light bloom <span id="sBloomv">0.80</span>
         <input type="range" id="sBloom" min="0" max="2.5" step="0.05"></label>
-      <label>Виньетка <span id="sVignv">0.70</span>
+      <label>Vignette <span id="sVignv">0.70</span>
         <input type="range" id="sVign" min="0" max="1.5" step="0.05"></label>
       </div>
     </div>
 
     <div id="stats">—</div>
-    <div id="hint">рисуйте стены мышью · правая кнопка стирает · <kbd>H</kbd> скрыть панель · <kbd>Пробел</kbd> пауза</div>
+    <div id="hint">draw walls with the mouse · right button erases · <kbd>H</kbd> hide the panel · <kbd>Space</kbd> pause</div>
     <div id="note"></div>
 
     <div id="help">
       <div>
-        <h3>Как это устроено</h3>
-        <p>Вода считается методом <b>Position Based Fluids</b> (Macklin &amp; Müller, 2013):
-           частицы двигаются свободно, а затем их положения проецируются на
-           ограничение постоянной плотности — так получается несжимаемость без
-           жёсткого шага по времени.</p>
-        <p>Сверху добавлены <b>XSPH-вязкость</b>, <b>возврат завихрённости</b>
-           (иначе численная схема съедает мелкие вихри), <b>поверхностное
-           натяжение по Akinci</b> — отсюда капли и мениск, и <b>смачивание</b>
-           стенок. Брызги, пена и пузырьки — отдельная система по Ihmsen (2012):
-           тип частицы определяется тем, сколько воды вокруг неё.</p>
-        <p>Стены хранятся полем расстояний. Плотность у стенки считается
-           честным интегралом ядра по полуплоскости, а равновесный
-           пристеночный отступ подбирается при запуске — поэтому вода не
-           липнет к стенам и не отскакивает от них.</p>
-        <p>Рисуется вода не кружочками: частицы размазываются в поле плотности,
-           из него берётся нормаль поверхности, дальше — преломление фона,
-           поглощение по <b>Бугеру–Ламберту</b> с настоящими коэффициентами
-           воды (красный гаснет в 20 раз быстрее синего — отсюда бирюза),
-           отражение неба по Френелю и блик.</p>
-        <h3 style="margin-top:18px">Инструменты</h3>
+        <h3>How this works</h3>
+        <p>The water is solved with <b>Position Based Fluids</b> (Macklin &amp; Müller, 2013):
+           particles move freely, and then their positions are projected onto
+           a constant density constraint — that is how incompressibility is obtained without
+           a stiff time step.</p>
+        <p>On top of that sit <b>XSPH viscosity</b>, <b>vorticity confinement</b>
+           (otherwise the numerical scheme eats the small eddies), <b>Akinci surface
+           tension</b> — hence the droplets and the meniscus, and wall <b>wetting</b>.
+           Spray, foam and bubbles are a separate system after Ihmsen (2012):
+           the type of a particle is decided by how much water surrounds it.</p>
+        <p>Walls are stored as a distance field. Density next to a wall is computed as
+           an honest integral of the kernel over the half plane, and the equilibrium
+           near-wall offset is fitted at start-up — which is why the water neither
+           sticks to the walls nor bounces off them.</p>
+        <p>The water is not drawn as little circles: particles are smeared into a density field,
+           the surface normal is taken from it, and then come refraction of the background,
+           <b>Beer–Lambert</b> absorption with the real coefficients of
+           water (red dies out 20 times faster than blue — hence the turquoise),
+           Fresnel reflection of the sky and a highlight.</p>
+        <h3 style="margin-top:18px">Tools</h3>
         <table>
-          <tr><td>Стена</td><td>рисует твёрдую преграду; правая кнопка стирает</td></tr>
-          <tr><td>Ластик</td><td>убирает нарисованное</td></tr>
-          <tr><td>Налить</td><td>льёт выбранную жидкость прямо под курсором</td></tr>
-          <tr><td>Кран</td><td>переставляет источник струи</td></tr>
-          <tr><td>Толкать</td><td>тащит воду за курсором — как провести
-            рукой сквозь неё. Вода прилипает к движущемуся телу, поэтому
-            <b>неподвижный курсор наоборот тормозит поток</b>, работая
-             преградой. Сила и радиус настраиваются.</td></tr>
-          <tr><td>Сифон</td><td>заполняет выбранной жидкостью узкий канал,
-            на который вы нажали. Сифон надо затравить: пустая трубка сама
-            воду через верх не поднимет.</td></tr>
+          <tr><td>Wall</td><td>draws a solid barrier; the right button erases</td></tr>
+          <tr><td>Eraser</td><td>removes what was drawn</td></tr>
+          <tr><td>Pour</td><td>pours the selected liquid right under the cursor</td></tr>
+          <tr><td>Tap</td><td>moves the source of the jet</td></tr>
+          <tr><td>Push</td><td>drags the water behind the cursor — like running
+            a hand through it. Water clings to a moving body, so a
+            <b>still cursor slows the flow down instead</b>, acting as
+             a barrier. Force and radius are adjustable.</td></tr>
+          <tr><td>Siphon</td><td>fills the narrow channel you clicked on
+            with the selected liquid. A siphon has to be primed: an empty tube
+            will not lift water over the top on its own.</td></tr>
         </table>
 
-        <h3 style="margin-top:18px">Клавиши</h3>
+        <h3 style="margin-top:18px">Keys</h3>
         <table>
-          <tr><td>1 … 6</td><td>инструменты</td></tr>
-          <tr><td>Пробел</td><td>пауза</td></tr>
-          <tr><td>C / X</td><td>слить воду / стереть стены</td></tr>
-          <tr><td>F</td><td>кран вкл-выкл</td></tr>
-          <tr><td>[ ]</td><td>размер кисти</td></tr>
-          <tr><td>H</td><td>скрыть интерфейс</td></tr>
+          <tr><td>1 … 6</td><td>tools</td></tr>
+          <tr><td>Space</td><td>pause</td></tr>
+          <tr><td>C / X</td><td>drain the water / erase the walls</td></tr>
+          <tr><td>F</td><td>tap on-off</td></tr>
+          <tr><td>[ ]</td><td>brush size</td></tr>
+          <tr><td>H</td><td>hide the interface</td></tr>
         </table>
         <p style="margin-top:16px;text-align:right">
-          <button onclick="document.getElementById('help').classList.remove('show')">Закрыть</button>
+          <button onclick="document.getElementById('help').classList.remove('show')">Close</button>
         </p>
       </div>
     </div>

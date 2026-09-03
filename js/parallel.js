@@ -1,13 +1,13 @@
 /*
- * parallel.js — управление рабочими потоками из главного.
+ * parallel.js — driving the worker threads from the main one.
  *
- * Главный поток физику НЕ считает. Причина простая: пока он считает, он не
- * рисует и не отвечает на мышь. Он только раздаёт команду «шаг» и получает
- * сообщение о готовности, а рисует по снимку предыдущего состояния — так
- * счёт и отрисовка идут одновременно, а не по очереди.
+ * The main thread does NOT compute physics. The reason is simple: while it
+ * computes it neither draws nor answers the mouse. It only hands out the "step"
+ * command and receives the ready message, and it draws from a snapshot of the
+ * previous state — so the solve and the drawing run at once, not in turn.
  *
- * Работает только при включённой изоляции источника (COOP/COEP), иначе
- * SharedArrayBuffer недоступен и делить память не с кем. Отсюда serve.py.
+ * This works only with origin isolation enabled (COOP/COEP), otherwise a
+ * SharedArrayBuffer is unavailable and there is no memory to share. Hence serve.py.
  */
 (function (root) {
   'use strict';
@@ -19,17 +19,17 @@
   }
 
   function reason() {
-    if (typeof Worker === 'undefined') return 'нет Worker';
+    if (typeof Worker === 'undefined') return 'no Worker';
     if (typeof SharedArrayBuffer === 'undefined')
-      return 'нет SharedArrayBuffer — нужны заголовки COOP/COEP (serve.py)';
+      return 'no SharedArrayBuffer — the COOP/COEP headers are required (serve.py)';
     if (typeof crossOriginIsolated !== 'undefined' && !crossOriginIsolated)
-      return 'страница не изолирована (COOP/COEP) — запустите через serve.py';
+      return 'the page is not isolated (COOP/COEP) — start it through serve.py';
     return null;
   }
 
   /*
    * cfg: { fluid, solid, threads, version, onReady }
-   * fluid уже создан над общей ареной, solid — над общим буфером поля.
+   * fluid is already built over the shared arena, solid over the shared field buffer.
    */
   function Pool(cfg) {
     this.f = cfg.fluid;
@@ -58,7 +58,7 @@
         if (e.data.msg === 'ready') { if (++got === self.nT) { self.ready = true; cfg.onReady(); } }
         else if (e.data.msg === 'done') { self.busy = false; if (self.onStepDone) self.onStepDone(); }
       };
-      w.onerror = function (e) { cfg.onError && cfg.onError(e.message || 'ошибка воркера'); };
+      w.onerror = function (e) { cfg.onError && cfg.onError(e.message || 'worker error'); };
       w.postMessage({
         cmd: 'init', v: cfg.version, id: id, nT: this.nT,
         arena: this.f.arena.buf, ctrl: this.ctrlBuf, params: this.parBuf,
@@ -72,13 +72,13 @@
     }
   }
 
-  /* Запустить шаг. Возвращает false, если предыдущий ещё не закончился. */
+  /* Start a step. Returns false if the previous one has not finished yet. */
   Pool.prototype.step = function (dt) {
     if (!this.ready || this.busy) return false;
     var PS = root.ParStep;
     PS.rebalance(this.bounds, this.times, this.f.n, this.nT, this.share);
-    // средний вес налитого считает главный поток: одна свёртка по частицам,
-    // рабочим она приходит вместе с остальными параметрами
+    // the mean weight of what has been poured is computed by the main thread: one
+    // reduction over the particles, and the workers get it with the rest of the params
     this.f.updateAmbient();
     PS.writeParams(this.params, this.f, dt);
     Atomics.store(this.ctrl, PS.C_N, this.f.n);
@@ -98,7 +98,7 @@
     this.ready = false;
   };
 
-  /* Сколько чистой работы досталось каждому потоку — для статистики. */
+  /* How much real work each thread got — for the statistics. */
   Pool.prototype.load = function () {
     var out = [];
     for (var i = 0; i < this.nT; i++)

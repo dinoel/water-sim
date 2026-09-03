@@ -1,4 +1,4 @@
-/* Дешёвые проверки физики в node: node test/test.js */
+/* Cheap physics checks in node: node test/test.js */
 var SDF = require('../js/sdf.js');
 var WS = require('../js/solver.js');
 
@@ -10,8 +10,8 @@ function ok(name, cond, info) {
 }
 function near(a, b, tol) { return Math.abs(a - b) <= tol; }
 
-/* ---------- 1. нормировка двумерных ядер ---------------------------- */
-console.log('\n[ядра, 2D нормировка]');
+/* ---------- 1. normalisation of the two-dimensional kernels --------- */
+console.log('\n[kernels, 2D normalisation]');
 (function () {
   var h = 0.0825;
   var k6 = 4 / (Math.PI * Math.pow(h, 8));
@@ -22,64 +22,64 @@ console.log('\n[ядра, 2D нормировка]');
     sum6 += k6 * t * t * t * 2 * Math.PI * r * dr;
     sumS += kS * u * u * u * 2 * Math.PI * r * dr;
   }
-  ok('интеграл Poly6 = 1', near(sum6, 1, 2e-3), 'получено ' + sum6.toFixed(5));
-  ok('интеграл Spiky = 1', near(sumS, 1, 2e-3), 'получено ' + sumS.toFixed(5));
+  ok('integral of Poly6 = 1', near(sum6, 1, 2e-3), 'got ' + sum6.toFixed(5));
+  ok('integral of Spiky = 1', near(sumS, 1, 2e-3), 'got ' + sumS.toFixed(5));
 
-  // grad Spiky = -30/(pi h^5) (h-r)^2 — сверяем с численной производной W
+  // grad Spiky = -30/(pi h^5) (h-r)^2 — checked against the numerical derivative of W
   var r0 = h * 0.37, e = 1e-7;
   var W = function (r) { var u = h - r; return kS * u * u * u; };
   var num = (W(r0 + e) - W(r0 - e)) / (2 * e);
   var ana = -30 / (Math.PI * Math.pow(h, 5)) * (h - r0) * (h - r0);
-  ok('grad Spiky совпадает с dW/dr', near(num / ana, 1, 1e-3),
-     'числ ' + num.toFixed(1) + ' / аналит ' + ana.toFixed(1));
+  ok('grad Spiky matches dW/dr', near(num / ana, 1, 1e-3),
+     'numeric ' + num.toFixed(1) + ' / analytic ' + ana.toFixed(1));
 })();
 
-/* ---------- 2. граничная таблица ------------------------------------ */
-console.log('\n[граничный член: срезанная ядром полуплоскость]');
+/* ---------- 2. the boundary table ----------------------------------- */
+console.log('\n[boundary term: a half-plane cut off by the kernel]');
 (function () {
   var h = 0.0825;
   var f = new WS.Fluid({ width: 1, height: 1, spacing: h / 2.2, maxParticles: 10 });
-  ok('missing(0) = 0.5 (половина ядра за стенкой)', near(f.boundaryMissing(0), 0.5, 5e-3),
+  ok('missing(0) = 0.5 (half the kernel behind the wall)', near(f.boundaryMissing(0), 0.5, 5e-3),
      f.boundaryMissing(0).toFixed(4));
   ok('missing(h) = 0', near(f.boundaryMissing(f.h), 0, 1e-3), f.boundaryMissing(f.h).toFixed(4));
   ok('missing(-h) = 1', near(f.boundaryMissing(-f.h), 1, 1e-3), f.boundaryMissing(-f.h).toFixed(4));
   var mono = true;
   for (var d = -f.h; d < f.h; d += f.h / 50)
     if (f.boundaryMissing(d + f.h / 50) > f.boundaryMissing(d) + 1e-6) mono = false;
-  ok('missing монотонно убывает', mono);
+  ok('missing decreases monotonically', mono);
 })();
 
-/* ---------- 3. равновесная плотность -------------------------------- */
-console.log('\n[равновесная плотность измерена, а не задана]');
+/* ---------- 3. the equilibrium density ------------------------------ */
+console.log('\n[the equilibrium density is measured, not prescribed]');
 (function () {
   var dp = 0.0375;
   var f = new WS.Fluid({ width: 8, height: 4.5, spacing: dp, maxParticles: 10 });
-  // теоретически rho0 ≈ m / площадь_на_частицу для гексагональной упаковки
+  // theoretically rho0 ~ m / area_per_particle for hexagonal packing
   var theo = 1 / (dp * dp * Math.sqrt(3) / 2);
-  ok('rho0 близка к 1/(площадь ячейки упаковки)', near(f.rho0 / theo, 1, 0.05),
-     'rho0=' + f.rho0.toFixed(1) + ' теория=' + theo.toFixed(1));
-  ok('rho0 положительна и конечна', isFinite(f.rho0) && f.rho0 > 0);
+  ok('rho0 is close to 1/(area of a packing cell)', near(f.rho0 / theo, 1, 0.05),
+     'rho0=' + f.rho0.toFixed(1) + ' theory=' + theo.toFixed(1));
+  ok('rho0 is positive and finite', isFinite(f.rho0) && f.rho0 > 0);
   ok('gradSumSq0 > 0', f.gradSumSq0 > 0, f.gradSumSq0.toExponential(3));
 })();
 
 /* ---------- 4. SDF --------------------------------------------------- */
-console.log('\n[SDF стен]');
+console.log('\n[the SDF of the walls]');
 (function () {
   var s = new SDF.Solid(200, 120, 0.025);
   s.paintRect(1.0, 1.0, 3.0, 2.0, 1);
   s.rebuild();
-  ok('внутри блока расстояние отрицательное', s.sample(2.0, 1.5) < 0, s.sample(2.0, 1.5).toFixed(4));
-  ok('снаружи положительное', s.sample(2.0, 0.5) > 0, s.sample(2.0, 0.5).toFixed(4));
-  var d = s.sample(2.0, 0.7);   // 0.3 м над верхней гранью
-  ok('расстояние сверху ≈ 0.3 м', near(d, 0.3, 0.03), d.toFixed(4));
+  ok('inside the block the distance is negative', s.sample(2.0, 1.5) < 0, s.sample(2.0, 1.5).toFixed(4));
+  ok('outside it is positive', s.sample(2.0, 0.5) > 0, s.sample(2.0, 0.5).toFixed(4));
+  var d = s.sample(2.0, 0.7);   // 0.3 m above the top face
+  ok('the distance from above is ~0.3 m', near(d, 0.3, 0.03), d.toFixed(4));
   var out = [0, 0];
   s.probe(2.0, 0.7, out);
-  ok('нормаль над блоком смотрит вверх', out[1] < -0.9, '(' + out[0].toFixed(2) + ',' + out[1].toFixed(2) + ')');
-  ok('нормаль единичная', near(Math.hypot(out[0], out[1]), 1, 1e-3));
+  ok('the normal above the block points up', out[1] < -0.9, '(' + out[0].toFixed(2) + ',' + out[1].toFixed(2) + ')');
+  ok('the normal is a unit vector', near(Math.hypot(out[0], out[1]), 1, 1e-3));
 })();
 
-/* ---------- 5. прорыв плотины: устойчивость и несжимаемость ---------- */
-console.log('\n[прорыв плотины: 600 шагов]');
+/* ---------- 5. dam break: stability and incompressibility ----------- */
+console.log('\n[dam break: 600 steps]');
 var damResult = (function () {
   var W = 8, H = 4.5, cell = 0.025;
   var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
@@ -97,29 +97,29 @@ var damResult = (function () {
     if (f.px[i] < -0.01 || f.px[i] > W + 0.01 || f.py[i] > H + 0.01) escaped++;
     if (solid.sample(f.px[i], f.py[i]) < -0.01) escaped++;
   }
-  ok('частиц не появилось и не исчезло', f.n === n0, n0 + ' шт');
-  ok('нет NaN/Inf', !f.hasNaN());
-  ok('никто не утёк за стенки', escaped === 0, escaped + ' нарушителей');
-  // односторонняя метрика (только положительные отклонения), поэтому
-  // беспорядок упаковки сам по себе даёт пару процентов
-  ok('средняя сжатость < 3%', maxComp < 0.03, (maxComp * 100).toFixed(3) + '%');
+  ok('no particle appeared or vanished', f.n === n0, n0 + ' pcs');
+  ok('no NaN/Inf', !f.hasNaN());
+  ok('nobody leaked through the walls', escaped === 0, escaped + ' offenders');
+  // a one-sided metric (positive deviations only), so the disorder of the
+  // packing gives a couple of per cent all by itself
+  ok('mean compression < 3%', maxComp < 0.03, (maxComp * 100).toFixed(3) + '%');
   var v = f.maxVelocity();
-  // вода падает с 3 м, свободное падение даёт ~7.7 м/с; всё сверх этого —
-  // численный разгон. Порог с запасом на всплески у дна.
-  ok('скорости не разгоняются', v < 16, 'max |v| = ' + v.toFixed(2) + ' м/с');
+  // the water falls from 3 m, free fall gives ~7.7 m/s; anything above that is
+  // numerical run-away. The threshold has room for the bursts at the bottom.
+  ok('the velocities do not run away', v < 16, 'max |v| = ' + v.toFixed(2) + ' m/s');
   return f;
 })();
 
-/* ---------- 6. гидростатика: покой остаётся покоем ------------------- */
-console.log('\n[гидростатика: столб воды в покое]');
+/* ---------- 6. hydrostatics: rest stays at rest --------------------- */
+console.log('\n[hydrostatics: a column of water at rest]');
 (function () {
   var W = 2, H = 3, cell = 0.02, dp = 0.03;
   var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
   solid.addBorder(3);
   solid.rebuild();
   var f = new WS.Fluid({ width: W, height: H, spacing: dp, maxParticles: 12000, solid: solid });
-  // заливаем ВПЛОТНУЮ к стенкам, с равновесным пристеночным отступом:
-  // иначе вода сначала падает, бьёт по дну, и мы меряем не гидростатику
+  // we fill RIGHT UP to the walls, with the equilibrium near-wall offset:
+  // otherwise the water first falls, hits the bottom, and we measure something else
   var sp = dp * Math.sqrt(3) / 2, row = 0;
   for (var y = H - 3 * cell - f.wallOffset; y > 1.1; y -= sp, row++) {
     var off = (row % 2) ? dp * 0.5 : 0;
@@ -131,10 +131,10 @@ console.log('\n[гидростатика: столб воды в покое]');
 
   for (var s = 0; s < 400; s++) f.step(1 / 60);
 
-  // Мгновенная скорость в PBF — это (q - p)/dt, то есть в неё входят и
-  // поправки решателя. Стоячая вода честно проверяется смещением центра
-  // масс, а дрожание — долей dp за кадр (оно меньше размера частицы и
-  // после экранного сглаживания в рендере не видно).
+  // The instantaneous velocity in PBF is (q - p)/dt, that is, the corrections of
+  // the solver enter into it as well. Standing water is honestly checked by the
+  // displacement of the centre of mass, and the jitter by a fraction of dp per frame
+  // (it is smaller than a particle and invisible after screen smoothing in the render).
   var cx0 = 0, cy0 = 0;
   for (i = 0; i < f.n; i++) { cx0 += f.px[i]; cy0 += f.py[i]; }
   cx0 /= f.n; cy0 /= f.n;
@@ -146,32 +146,32 @@ console.log('\n[гидростатика: столб воды в покое]');
   }
   cx1 /= f.n; cy1 /= f.n;
   var drift = Math.sqrt((cx1 - cx0) * (cx1 - cx0) + (cy1 - cy0) * (cy1 - cy0));
-  ok('вода в покое не течёт', drift < 0.005, 'центр масс за 1 с: ' + (drift * 1000).toFixed(2) + ' мм');
+  ok('water at rest does not flow', drift < 0.005, 'centre of mass over 1 s: ' + (drift * 1000).toFixed(2) + ' mm');
   var jitter = vsum / f.n / 60 / dp;
-  ok('дрожание меньше размера частицы', jitter < 0.35,
-     (jitter * 100).toFixed(1) + '% от dp за кадр');
+  ok('the jitter is smaller than a particle', jitter < 0.35,
+     (jitter * 100).toFixed(1) + '% of dp per frame');
 
   var flying = 0;
   for (i = 0; i < f.n; i++) if (f.py[i] < y0 - 0.05) flying++;
-  ok('решатель не выбрасывает частицы вверх', flying === 0, flying + ' шт');
+  ok('the solver does not throw particles upwards', flying === 0, flying + ' pcs');
 
-  // несжимаемость: плотность в толще не должна расти с глубиной
+  // incompressibility: the density in the body must not grow with depth
   var bins = 4, sum = new Float64Array(bins), cnt = new Int32Array(bins);
   var yMax = -9;
   for (i = 0; i < f.n; i++) if (f.py[i] > yMax) yMax = f.py[i];
   for (i = 0; i < f.n; i++) {
-    if (f.bdist[i] < f.h) continue;                  // не у стенки
+    if (f.bdist[i] < f.h) continue;                  // not at a wall
     var b = Math.min(bins - 1, Math.max(0, Math.floor((f.py[i] - y0) / (yMax - y0 + 1e-9) * bins)));
     sum[b] += f.rho[i] / f.rho0 - 1; cnt[b]++;
   }
-  // верхний слой пропускаем: у свободной поверхности плотность занижена
-  // по определению (соседей сверху нет), это не сжимаемость
+  // we skip the top layer: at a free surface the density is understated
+  // by definition (there are no neighbours above), and that is not compressibility
   var top = cnt[1] ? sum[1] / cnt[1] : 0, bot = cnt[bins - 1] ? sum[bins - 1] / cnt[bins - 1] : 0;
-  ok('плотность в толще не растёт с глубиной', Math.abs(bot - top) < 0.03,
-     'под поверхностью ' + (top * 100).toFixed(2) + '%, у дна ' + (bot * 100).toFixed(2) + '%');
+  ok('the density in the body does not grow with depth', Math.abs(bot - top) < 0.03,
+     'below the surface ' + (top * 100).toFixed(2) + '%, at the bottom ' + (bot * 100).toFixed(2) + '%');
 
-  // поверхность горизонтальна; берём 4-ю сверху частицу столбца,
-  // чтобы одиночная капля не портила замер
+  // the surface is horizontal; we take the 4th particle from the top of a column,
+  // so that a single droplet does not spoil the measurement
   var cols = 16, colY = [];
   for (var c = 0; c < cols; c++) colY.push([]);
   for (i = 0; i < f.n; i++) {
@@ -185,40 +185,40 @@ console.log('\n[гидростатика: столб воды в покое]');
     tops.push(colY[c][3]);
   }
   var mn = Math.min.apply(null, tops), mx = Math.max.apply(null, tops);
-  ok('свободная поверхность горизонтальна', mx - mn < 0.1,
-     'перепад ' + ((mx - mn) * 100).toFixed(1) + ' см');
+  ok('the free surface is horizontal', mx - mn < 0.1,
+     'difference ' + ((mx - mn) * 100).toFixed(1) + ' cm');
 })();
 
-/* ---------- 7. сообщающиеся сосуды ---------------------------------- */
-console.log('\n[сообщающиеся сосуды: уровень выравнивается]');
+/* ---------- 7. communicating vessels -------------------------------- */
+console.log('\n[communicating vessels: the level evens out]');
 (function () {
   var W = 3, H = 2.5, cell = 0.02;
   var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
   solid.addBorder(3);
-  solid.paintRect(1.45, 0.0, 1.55, 1.9, 1);   // перегородка с щелью у дна
+  solid.paintRect(1.45, 0.0, 1.55, 1.9, 1);   // a partition with a gap at the bottom
   solid.rebuild();
   var f = new WS.Fluid({ width: W, height: H, spacing: 0.03, maxParticles: 9000, solid: solid });
   f.vorticity = 0.05;
-  f.fillRect(0.1, 0.6, 1.4, 2.4, 0);          // вода только слева
+  f.fillRect(0.1, 0.6, 1.4, 2.4, 0);          // water on the left only
   for (var s = 0; s < 900; s++) f.step(1 / 60);
   var lTop = 1e9, rTop = 1e9, lN = 0, rN = 0;
   for (var i = 0; i < f.n; i++) {
     if (f.px[i] < 1.4) { lN++; if (f.py[i] < lTop) lTop = f.py[i]; }
     else if (f.px[i] > 1.6) { rN++; if (f.py[i] < rTop) rTop = f.py[i]; }
   }
-  ok('вода перетекла во второй сосуд', rN > f.n * 0.25, 'слева ' + lN + ', справа ' + rN);
-  ok('уровни сравнялись с точностью до полутора рядов',
+  ok('the water flowed over into the second vessel', rN > f.n * 0.25, 'left ' + lN + ', right ' + rN);
+  ok('the levels evened out to within one and a half rows',
      Math.abs(lTop - rTop) < f.dp * 1.5,
-     'перепад ' + (Math.abs(lTop - rTop) * 100).toFixed(1) + ' см');
+     'difference ' + (Math.abs(lTop - rTop) * 100).toFixed(1) + ' cm');
 })();
 
-/* ---------- 7b. длинная U-труба ------------------------------------ */
-console.log('\n[длинная U-труба: остаточный напор исчезает]');
+/* ---------- 7b. a long U-pipe -------------------------------------- */
+console.log('\n[a long U-pipe: the residual head disappears]');
 (function () {
   var W = 8, H = 4.5, cell = 0.025, dp = 0.046875;
   var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
   solid.addBorder(3);
-  // Монолит с вырезанной полостью: два стакана, две шахты и длинная труба.
+  // A monolith with a cavity cut out: two beakers, two shafts and a long pipe.
   solid.paintRect(0.78, 0.45, 7.22, 4.02, 1);
   solid.paintRect(1.00, 0.30, 2.40, 2.52, 0);
   solid.paintRect(1.38, 2.30, 1.82, 3.80, 0);
@@ -233,7 +233,7 @@ console.log('\n[длинная U-труба: остаточный напор и�
   for (var y = 0.5 + dp * 0.5; y < 3.78; y += dy, row++) {
     var off = row % 2 ? dp * 0.5 : 0;
     for (var x = 0.8 + dp * 0.5 + off; x < 7.2; x += dp) {
-      // Начальный уровень слева на 30 см выше; вся труба уже заполнена.
+      // The initial level on the left is 30 cm higher; the whole pipe is already full.
       var left = x > 1.0 && x < 2.4 && y > 1.18 && y < 2.52;
       var right = x > 5.6 && x < 7.0 && y > 1.48 && y < 2.52;
       var ls = x > 1.38 && x < 1.82 && y > 2.30 && y < 3.80;
@@ -254,7 +254,7 @@ console.log('\n[длинная U-труба: остаточный напор и�
         if (f.px[i] >= lo && f.px[i] < hi && f.py[i] < 2.55) ys.push(f.py[i]);
       if (ys.length > 5) {
         ys.sort(function (a, b) { return a - b; });
-        tops.push(ys[1]);       // одиночная брызга не считается уровнем
+        tops.push(ys[1]);       // a single splash does not count as a level
       }
     }
     tops.sort(function (a, b) { return a - b; });
@@ -271,32 +271,32 @@ console.log('\n[длинная U-труба: остаточный напор и�
     }
   }
   pipeVx /= Math.max(1, pipeN);
-  ok('уровни сходятся ближе половины ряда частиц', delta < dp * 0.5,
-     'перепад ' + (delta * 100).toFixed(2) + ' см при dp=' + (dp * 100).toFixed(2) + ' см');
-  ok('после выравнивания в трубе нет постоянного течения',
+  ok('the levels converge closer than half a particle row', delta < dp * 0.5,
+     'difference ' + (delta * 100).toFixed(2) + ' cm at dp=' + (dp * 100).toFixed(2) + ' cm');
+  ok('after evening out there is no steady flow in the pipe',
      Math.abs(pipeVx) < 0.05 && !f.hasNaN(),
-     'средняя vx ' + pipeVx.toFixed(4) + ' м/с');
+     'mean vx ' + pipeVx.toFixed(4) + ' m/s');
 })();
 
-/* ---------- 8. тонкая стенка: нет туннелирования --------------------- */
-console.log('\n[быстрая капля против тонкой стенки]');
+/* ---------- 8. a thin wall: no tunnelling --------------------------- */
+console.log('\n[a fast droplet against a thin wall]');
 (function () {
   var W = 2, H = 3, cell = 0.02;
   var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
   solid.addBorder(3);
-  solid.paintRect(0.0, 2.0, 2.0, 2.06, 1);    // стенка толщиной 6 см
+  solid.paintRect(0.0, 2.0, 2.0, 2.06, 1);    // a wall 6 cm thick
   solid.rebuild();
   var f = new WS.Fluid({ width: W, height: H, spacing: 0.03, maxParticles: 500, solid: solid });
   for (var i = 0; i < 60; i++)
-    f.add(0.5 + (i % 10) * 0.03, 0.2 + Math.floor(i / 10) * 0.03, 0, 22);  // 22 м/с вниз
+    f.add(0.5 + (i % 10) * 0.03, 0.2 + Math.floor(i / 10) * 0.03, 0, 22);  // 22 m/s downwards
   for (var s = 0; s < 200; s++) f.step(1 / 60);
   var through = 0;
   for (i = 0; i < f.n; i++) if (f.py[i] > 2.1) through++;
-  ok('никто не проскочил сквозь стенку', through === 0, through + ' проскочило');
+  ok('nobody slipped through the wall', through === 0, through + ' slipped through');
 })();
 
-/* ---------- 9. кран льёт в бак, пока не переполнит ------------------- */
-console.log('\n[кран: наполняем бак до отказа]');
+/* ---------- 9. the tap pours into a tank until it overflows --------- */
+console.log('\n[the tap: filling the tank to the brim]');
 (function () {
   var W = 2, H = 2.5, cell = 0.02, dp = 0.03;
   var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
@@ -310,25 +310,25 @@ console.log('\n[кран: наполняем бак до отказа]');
     f.step(1 / 60);
     if (s > 60) { maxComp = Math.max(maxComp, f.meanCompression()); maxV = Math.max(maxV, f.maxVelocity()); }
   }
-  ok('нет NaN при непрерывном вливе', !f.hasNaN());
-  ok('кран остановился на пределе', f.n === f.max, f.n + ' / ' + f.max);
+  ok('no NaN under a continuous inflow', !f.hasNaN());
+  ok('the tap stopped at the limit', f.n === f.max, f.n + ' / ' + f.max);
   var inside = 0, out = 0;
   for (var i = 0; i < f.n; i++) {
     if (solid.sample(f.px[i], f.py[i]) < -0.01) inside++;
     if (f.px[i] < 0 || f.px[i] > W || f.py[i] > H) out++;
   }
-  ok('никто не в стенке и не за баком', inside === 0 && out === 0, inside + ' в стенке, ' + out + ' снаружи');
-  ok('плотность в месте рождения не скачет', maxComp < 0.05, (maxComp * 100).toFixed(2) + '%');
-  ok('струя никого не разгоняет', maxV < 16, 'max |v| = ' + maxV.toFixed(2) + ' м/с');
+  ok('nobody is in a wall or outside the tank', inside === 0 && out === 0, inside + ' in a wall, ' + out + ' outside');
+  ok('the density at the birthplace does not jump', maxComp < 0.05, (maxComp * 100).toFixed(2) + '%');
+  ok('the jet does not accelerate anybody', maxV < 16, 'max |v| = ' + maxV.toFixed(2) + ' m/s');
 
-  // вода должна дойти до дна и налиться, а не зависнуть
+  // the water has to reach the bottom and fill up, not hang in the air
   var deep = 0;
   for (i = 0; i < f.n; i++) if (f.py[i] > H - 0.5) deep++;
-  ok('вода налилась снизу', deep > f.n * 0.2, deep + ' из ' + f.n + ' в нижних 50 см');
+  ok('the water filled up from below', deep > f.n * 0.2, deep + ' of ' + f.n + ' in the bottom 50 cm');
 })();
 
-/* ---------- 10. стену рисуют прямо по воде --------------------------- */
-console.log('\n[стену рисуют по залитой воде]');
+/* ---------- 10. a wall is drawn straight over the water ------------- */
+console.log('\n[a wall drawn over poured water]');
 (function () {
   var W = 2, H = 2.5, cell = 0.02, dp = 0.03;
   var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
@@ -339,27 +339,27 @@ console.log('\n[стену рисуют по залитой воде]');
   for (var s = 0; s < 120; s++) f.step(1 / 60);
   var before = f.n;
 
-  // мазок кистью поперёк бассейна
+  // a brush stroke across the pool
   solid.paintSegment(0.2, 1.8, 1.8, 1.8, 0.06, 1);
   solid.rebuild();
   var killed = f.removeInside();
-  ok('запертые в стенке частицы удалены', killed > 0, killed + ' шт из ' + before);
+  ok('particles trapped in the wall are removed', killed > 0, killed + ' pcs of ' + before);
 
   var maxV = 0;
   for (s = 0; s < 200; s++) { f.step(1 / 60); maxV = Math.max(maxV, f.maxVelocity()); }
-  ok('нет NaN после рисования по воде', !f.hasNaN());
-  ok('стенка не выстреливает водой', maxV < 12, 'max |v| = ' + maxV.toFixed(2) + ' м/с');
+  ok('no NaN after drawing over the water', !f.hasNaN());
+  ok('the wall does not shoot water out', maxV < 12, 'max |v| = ' + maxV.toFixed(2) + ' m/s');
   var inside = 0;
   for (var i = 0; i < f.n; i++) if (solid.sample(f.px[i], f.py[i]) < -0.01) inside++;
-  ok('никто не остался внутри стенки', inside === 0, inside + ' шт');
+  ok('nobody was left inside the wall', inside === 0, inside + ' pcs');
 })();
 
-/* ---------- 11. сверка с экспериментом: прорыв плотины -------------- */
-console.log('\n[эталон Koshizuka & Oka 1996: фронт прорыва плотины]');
+/* ---------- 11. checking against experiment: dam break ------------- */
+console.log('\n[reference Koshizuka & Oka 1996: the dam break front]');
 (function () {
-  // Колонна воды ширины L и высоты 2L рушится под своим весом.
-  // Безразмерные: T = t*sqrt(2g/L), Z = положение фронта / L.
-  // Опубликованный эксперимент: T=1 -> 1.5, T=2 -> 2.5, T=3 -> 3.6.
+  // A column of water of width L and height 2L collapses under its own weight.
+  // Dimensionless: T = t*sqrt(2g/L), Z = position of the front / L.
+  // The published experiment: T=1 -> 1.5, T=2 -> 2.5, T=3 -> 3.6.
   var expect = { 1: 1.5, 1.5: 2.0, 2: 2.5, 2.5: 3.1, 3: 3.6 };
   function frontAt(dp) {
     var L = 1.0, W = 6, H = 3, cell = 0.02;
@@ -376,7 +376,7 @@ console.log('\n[эталон Koshizuka & Oka 1996: фронт прорыва п�
         var xs = [];
         for (var i = 0; i < f.n; i++) if (f.py[i] > floor - 0.25) xs.push(f.px[i]);
         xs.sort(function (a, b) { return a - b; });
-        out[targets[ti]] = (xs[Math.floor(xs.length * 0.99)] - x0) / L;  // 99-й перцентиль: без одиночных брызг
+        out[targets[ti]] = (xs[Math.floor(xs.length * 0.99)] - x0) / L;  // 99th percentile: no single splashes
         ti++;
       }
     }
@@ -385,17 +385,17 @@ console.log('\n[эталон Koshizuka & Oka 1996: фронт прорыва п�
     return { err: err / c, txt: txt.join(' '), n: f.n };
   }
   var coarse = frontAt(0.045), fine = frontAt(0.03);
-  ok('фронт совпадает с экспериментом (грубая сетка)', coarse.err < 0.12,
-     coarse.txt + '  ошибка ' + (coarse.err * 100).toFixed(1) + '%');
-  ok('фронт совпадает с экспериментом (мелкая сетка)', fine.err < 0.10,
-     fine.txt + '  ошибка ' + (fine.err * 100).toFixed(1) + '%');
-  // сходимость: измельчение сетки должно приближать к эксперименту, а не наоборот
-  ok('решение сходится при измельчении', fine.err < coarse.err + 0.005,
+  ok('the front matches the experiment (coarse grid)', coarse.err < 0.12,
+     coarse.txt + '  error ' + (coarse.err * 100).toFixed(1) + '%');
+  ok('the front matches the experiment (fine grid)', fine.err < 0.10,
+     fine.txt + '  error ' + (fine.err * 100).toFixed(1) + '%');
+  // convergence: refining the grid should bring us closer to the experiment, not further
+  ok('the solution converges under refinement', fine.err < coarse.err + 0.005,
      (coarse.err * 100).toFixed(1) + '% -> ' + (fine.err * 100).toFixed(1) + '%');
 })();
 
-/* ---------- 12. струя держится, а не разрежается -------------------- */
-console.log('\n[связность падающей струи]');
+/* ---------- 12. the jet holds together instead of thinning out ------ */
+console.log('\n[connectedness of a falling jet]');
 (function () {
   var W = 3, H = 4.5, cell = 0.025, dp = 0.045;
   var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
@@ -415,34 +415,34 @@ console.log('\n[связность падающей струи]');
     return { w: xs[Math.floor(xs.length * 0.9)] - xs[Math.floor(xs.length * 0.1)], rho: rho / c, n: c };
   }
   var top = slice(0.6), bot = slice(2.2);
-  ok('струя доходит до низа', top && bot, top && bot ? 'срезы получены' : 'струя распалась');
+  ok('the jet reaches the bottom', top && bot, top && bot ? 'slices obtained' : 'the jet fell apart');
   if (top && bot) {
-    // свободная струя разгоняется и обязана сужаться, оставаясь плотной
-    ok('струя остаётся плотной', bot.rho > 0.7,
-       'ρ/ρ0 сверху ' + top.rho.toFixed(2) + ', снизу ' + bot.rho.toFixed(2));
-    ok('струя сужается на разгоне', bot.w <= top.w * 1.15,
-       'ширина ' + (top.w * 100).toFixed(0) + ' см -> ' + (bot.w * 100).toFixed(0) + ' см');
+    // a free jet accelerates and is bound to narrow while staying dense
+    ok('the jet stays dense', bot.rho > 0.7,
+       'rho/rho0 at the top ' + top.rho.toFixed(2) + ', at the bottom ' + bot.rho.toFixed(2));
+    ok('the jet narrows as it accelerates', bot.w <= top.w * 1.15,
+       'width ' + (top.w * 100).toFixed(0) + ' cm -> ' + (bot.w * 100).toFixed(0) + ' cm');
   }
 })();
 
-/* ---------- 13. струя не пропадает, когда разгоняется ---------------- */
-console.log('\n[видимость струи на разгоне]');
+/* ---------- 13. the jet does not vanish as it accelerates ----------- */
+console.log('\n[visibility of the jet under acceleration]');
 (function () {
   var R = require('../js/render.js');
   var sp = R.splat;
 
   var dpPx, radius, cal, iso;
   function useQuality(dp) {
-    dpPx = dp; radius = dp * 2.2 * 1.6;      // радиус кляксы = 1.6 * h
+    dpPx = dp; radius = dp * 2.2 * 1.6;      // blob radius = 1.6 * h
     cal = sp.calibrate(dpPx, radius);
     iso = cal.iso;
   }
   useQuality(7.5);
 
   /*
-   * Струя из nCols частиц в ряду. Ряды выпускаются через dp*sqrt(3)/2 пути,
-   * поэтому на скорости v расстояние между рядами растёт как v/v0.
-   * Считаем поле в центре струи ровно так же, как складывает его GPU.
+   * A jet of nCols particles per row. Rows are emitted every dp*sqrt(3)/2 of path,
+   * so at speed v the distance between rows grows as v/v0.
+   * We compute the field in the centre of the jet exactly as the GPU sums it.
    */
   function fieldInJet(v0, v, nCols, stretch) {
     var rowGap = dpPx * Math.sqrt(3) / 2 * (v / v0);
@@ -463,59 +463,59 @@ console.log('\n[видимость струи на разгоне]');
     return t * t * (3 - 2 * t);
   }
 
-  ok('изоуровень положителен', iso > 0, 'iso = ' + iso.toFixed(2) +
-     ' при полной упаковке ' + cal.fullField.toFixed(2));
+  ok('the isolevel is positive', iso > 0, 'iso = ' + iso.toFixed(2) +
+     ' at full packing ' + cal.fullField.toFixed(2));
 
-  // струя шириной 7 частиц, выпуск 2.4 м/с, разгон до 10 м/с (падение с 4.5 м)
+  // a jet 7 particles wide, emitted at 2.4 m/s, accelerating to 10 m/s (a 4.5 m fall)
   var v0 = 2.4, worst = 1, line = [];
   [2.4, 4, 6, 8, 10].forEach(function (v) {
     var c = cover(fieldInJet(v0, v, 7, 0.22));
-    line.push(v + ' м/с: ' + (c * 100).toFixed(0) + '%');
+    line.push(v + ' m/s: ' + (c * 100).toFixed(0) + '%');
     if (c < worst) worst = c;
   });
-  ok('струя видна на всём разгоне', worst > 0.55, line.join(', '));
+  ok('the jet is visible throughout the acceleration', worst > 0.55, line.join(', '));
 
-  // без вытягивания клякс струя обязана пропадать — иначе тест ничего не ловит
+  // without stretching the blobs the jet is bound to vanish — otherwise the test catches nothing
   var noStretch = cover(fieldInJet(v0, 10, 7, 0));
-  ok('без вытягивания клякс струя действительно пропадает', noStretch < 0.15,
-     'покрытие ' + (noStretch * 100).toFixed(0) + '%');
+  ok('without stretched blobs the jet really does vanish', noStretch < 0.15,
+     'coverage ' + (noStretch * 100).toFixed(0) + '%');
 
-  // тонкая струя из 3 частиц в ряду тоже должна оставаться заметной
+  // a thin jet of 3 particles per row must stay noticeable too
   var thin = cover(fieldInJet(v0, 8, 3, 0.22));
-  ok('тонкая струя (3 частицы в ряду) видна', thin > 0.3,
-     'покрытие ' + (thin * 100).toFixed(0) + '%');
+  ok('a thin jet (3 particles per row) is visible', thin > 0.3,
+     'coverage ' + (thin * 100).toFixed(0) + '%');
 
-  // а спокойная вода не должна раздуваться от вытягивания
+  // and calm water must not swell up from the stretching
   var still = fieldInJet(0.5, 0.5, 15, 0.22) / cal.fullField;
-  ok('спокойная вода не раздувается', still > 0.97 && still < 1.03,
-     (still * 100).toFixed(0) + '% от плотности упаковки');
+  ok('calm water does not swell', still > 0.97 && still < 1.03,
+     (still * 100).toFixed(0) + '% of the packing density');
   var slosh = fieldInJet(1.5, 1.5, 15, 0.22) / cal.fullField;
-  ok('лёгкое волнение тоже не раздувает', slosh < 1.05,
-     (slosh * 100).toFixed(0) + '% от плотности упаковки');
+  ok('a light swell does not swell it either', slosh < 1.05,
+     (slosh * 100).toFixed(0) + '% of the packing density');
 
-  // то же самое на всех трёх уровнях качества: шаг частиц другой,
-  // а изоуровень пересчитывается — струя обязана оставаться видимой
-  [['низкое', 9.5], ['среднее', 7.5], ['высокое', 6.0]].forEach(function (q) {
+  // the same at all three quality levels: the particle spacing differs,
+  // and the isolevel is recomputed — the jet is bound to stay visible
+  [['low', 9.5], ['medium', 7.5], ['high', 6.0]].forEach(function (q) {
     useQuality(q[1]);
     var w = 1, st = 1;
     [2.4, 5, 8, 10].forEach(function (v) {
       w = Math.min(w, cover(fieldInJet(2.4, v, 7, 0.22)));
     });
     st = fieldInJet(0.5, 0.5, 15, 0.22) / cal.fullField;
-    ok('качество «' + q[0] + '»: струя видна, покой не раздут',
+    ok('quality "' + q[0] + '": the jet is visible, the rest is not swollen',
        w > 0.55 && st > 0.97 && st < 1.03,
-       'худшее покрытие струи ' + (w * 100).toFixed(0) + '%, покой ' + (st * 100).toFixed(0) + '%');
+       'worst jet coverage ' + (w * 100).toFixed(0) + '%, at rest ' + (st * 100).toFixed(0) + '%');
   });
 })();
 
-/* ---------- 14. массивы не меняются местами -------------------------- */
-console.log('\n[ссылки на массивы неподвижны]');
+/* ---------- 14. the arrays are not swapped -------------------------- */
+console.log('\n[references to the arrays stay put]');
 (function () {
-  // Сортировка частиц по ячейкам может либо копировать результат на место,
-  // либо просто поменять ссылки на буферы. Второе бесплатно, но данные у
-  // нас общие с рабочими потоками, а ссылки — свои у каждого: стоит одному
-  // потоку переставить их у себя, и он начнёт писать в буфер, из которого
-  // остальные не читают. Ломается через раз, по чётности перестановок.
+  // Sorting the particles by cells can either copy the result into place or simply
+  // swap the references to the buffers. The second is free, but our data is shared
+  // with the worker threads while the references belong to each of them: let one
+  // thread swap them at home, and it starts writing into a buffer the others do not
+  // read from. It breaks every other time, by the parity of the swaps.
   var W = 4, H = 3, cell = 0.025;
   var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
   solid.addBorder(3); solid.rebuild();
@@ -531,27 +531,27 @@ console.log('\n[ссылки на массивы неподвижны]');
   for (var s = 0; s < 12; s++) f.step(1 / 60);
 
   var moved = names.filter(function (k) { return f[k] !== before[k]; });
-  ok('ни один массив не подменён после 12 шагов', moved.length === 0,
-     moved.length ? 'уехали: ' + moved.join(', ') : 'все ' + names.length + ' на месте');
+  ok('not a single array was substituted after 12 steps', moved.length === 0,
+     moved.length ? 'moved: ' + moved.join(', ') : 'all ' + names.length + ' in place');
 
-  // и на всякий случай: смещения в арене тоже прежние
+  // and just in case: the offsets in the arena are the same too
   var offOk = f.px.byteOffset === before.px.byteOffset &&
               f.vx.byteOffset === before.vx.byteOffset;
-  ok('смещения в общей памяти не изменились', offOk,
+  ok('the offsets in shared memory did not change', offOk,
      'px @ ' + f.px.byteOffset + ', vx @ ' + f.vx.byteOffset);
 })();
 
-/* ---------- 15. разные жидкости --------------------------------------- */
-console.log('\n[жидкости: вода, масло, пиво, ртуть]');
+/* ---------- 15. the different liquids -------------------------------- */
+console.log('\n[liquids: water, oil, beer, mercury]');
 (function () {
   var M = WS.MATERIALS;
   var WATER = 0, OIL = 1, BEER = 2, HG = 3;
 
-  ok('плотности настоящие', M[WATER].density === 998 && M[OIL].density === 915 &&
+  ok('the densities are the real ones', M[WATER].density === 998 && M[OIL].density === 915 &&
      M[BEER].density === 1010 && M[HG].density === 13534,
      M.map(function (m) { return m.name + ' ' + m.density; }).join(', '));
 
-  /* Капля одной жидкости внутри другой: куда поедет. */
+  /* A drop of one liquid inside another: where it will go. */
   function drop(bulk, dropMat, startY, steps) {
     var W = 3, H = 3, cell = 0.02, dp = 0.045;
     var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
@@ -572,37 +572,37 @@ console.log('\n[жидкости: вода, масло, пиво, ртуть]');
     }
     var rel0 = meanY(dropMat) - meanY(bulk);
     for (var t = 0; t < steps; t++) f.step(1 / 60);
-    // y растёт вниз, поэтому уменьшение относительной высоты = всплытие
+    // y grows downwards, so a decrease in relative height = floating up
     return { rise: rel0 - (meanY(dropMat) - meanY(bulk)), nan: f.hasNaN(), n: f.n };
   }
 
   var oilUp = drop(WATER, OIL, 2.6, 900);
-  ok('масло всплывает в воде', oilUp.rise > 0.5 && !oilUp.nan,
-     'поднялось на ' + oilUp.rise.toFixed(2) + ' м');
+  ok('oil floats up in water', oilUp.rise > 0.5 && !oilUp.nan,
+     'rose by ' + oilUp.rise.toFixed(2) + ' m');
 
   var hgDown = drop(WATER, HG, 1.3, 900);
-  ok('ртуть тонет в воде', hgDown.rise < -0.5 && !hgDown.nan,
-     'опустилась на ' + (-hgDown.rise).toFixed(2) + ' м');
+  ok('mercury sinks in water', hgDown.rise < -0.5 && !hgDown.nan,
+     'sank by ' + (-hgDown.rise).toFixed(2) + ' m');
 
   var waterInOil = drop(OIL, WATER, 1.3, 900);
-  ok('вода тонет в масле', waterInOil.rise < -0.5,
-     'опустилась на ' + (-waterInOil.rise).toFixed(2) + ' м');
+  ok('water sinks in oil', waterInOil.rise < -0.5,
+     'sank by ' + (-waterInOil.rise).toFixed(2) + ' m');
 
-  // пиво и вода почти одной плотности (1010 против 998) — и не должны
-  // разделяться: в жизни они тоже смешиваются
+  // beer and water are of almost the same density (1010 against 998) — and must not
+  // separate: in real life they mix as well
   var beer = drop(WATER, BEER, 2.6, 900);
-  ok('пиво с водой не расслаивается', Math.abs(beer.rise) < 0.15,
-     'сдвиг ' + beer.rise.toFixed(2) + ' м');
+  ok('beer and water do not stratify', Math.abs(beer.rise) < 0.15,
+     'shift ' + beer.rise.toFixed(2) + ' m');
 
-  /* Порядок слоёв: наливаем заведомо неправильно и ждём, что перевернётся. */
+  /* The order of the layers: we pour them deliberately wrong and expect a flip. */
   (function () {
     var W = 3, H = 3, cell = 0.02, dp = 0.045;
     var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
     solid.addBorder(3); solid.rebuild();
     var f = new WS.Fluid({ width: W, height: H, spacing: dp, maxParticles: 20000, solid: solid });
-    f.fillRect(0.1, 1.3, 2.9, 1.85, 0.01, HG);     // ртуть сверху
+    f.fillRect(0.1, 1.3, 2.9, 1.85, 0.01, HG);     // mercury on top
     f.fillRect(0.1, 1.85, 2.9, 2.4, 0.01, WATER);
-    f.fillRect(0.1, 2.4, 2.9, 2.9, 0.01, OIL);     // масло снизу
+    f.fillRect(0.1, 2.4, 2.9, 2.9, 0.01, OIL);     // oil at the bottom
     for (var t = 0; t < 1200; t++) f.step(1 / 60);
     function meanY(m) {
       var s = 0, c = 0;
@@ -610,17 +610,17 @@ console.log('\n[жидкости: вода, масло, пиво, ртуть]');
       return c ? s / c : 0;
     }
     var yo = meanY(OIL), yw = meanY(WATER), yh = meanY(HG);
-    ok('слои встают по плотности: масло, вода, ртуть', yo < yw && yw < yh,
-       'масло ' + yo.toFixed(2) + ' < вода ' + yw.toFixed(2) + ' < ртуть ' + yh.toFixed(2) + ' м');
-    ok('перестановка слоёв никого не выбросила', !f.hasNaN() && f.n > 0, f.n + ' частиц');
+    ok('the layers settle by density: oil, water, mercury', yo < yw && yw < yh,
+       'oil ' + yo.toFixed(2) + ' < water ' + yw.toFixed(2) + ' < mercury ' + yh.toFixed(2) + ' m');
+    ok('rearranging the layers threw nobody out', !f.hasNaN() && f.n > 0, f.n + ' particles');
   })();
 
   /*
-   * Одна жидкость сама по себе обязана вести себя одинаково при любой
-   * плотности: чистая ртуть не должна плескаться как на планете с
-   * четырёхкратной тяжестью. Меняем ТОЛЬКО плотность, всё остальное
-   * оставляем прежним, и требуем побитового совпадения — за это отвечает
-   * опора выталкивающей силы на среднюю плотность налитого.
+   * A single liquid on its own is bound to behave the same at any density: pure
+   * mercury must not slosh as though on a planet with four times the gravity.
+   * We change ONLY the density, leave everything else as it was, and demand a
+   * bit-for-bit match — this is what resting the buoyancy force on the mean
+   * density of what has been poured is responsible for.
    */
   (function () {
     var W = 3, H = 3, cell = 0.02, dp = 0.04;
@@ -639,19 +639,19 @@ console.log('\n[жидкости: вода, масло, пиво, ртуть]');
     var maxd = 0;
     for (var i = 0; i < a.n; i++)
       maxd = Math.max(maxd, Math.abs(a.py[i] - b.py[i]), Math.abs(a.px[i] - b.px[i]));
-    ok('одна жидкость ведёт себя одинаково при любой плотности', maxd === 0,
-       'вода против ртути в чистом виде: расхождение ' +
-       (maxd === 0 ? '0' : maxd.toExponential(1)) + ' м');
+    ok('a single liquid behaves the same at any density', maxd === 0,
+       'water against mercury in pure form: divergence ' +
+       (maxd === 0 ? '0' : maxd.toExponential(1)) + ' m');
   })();
 })();
 
-/* ---------- 16. смачивание стенок ------------------------------------- */
-console.log('\n[мениск: смачивает или нет]');
+/* ---------- 16. wetting of the walls ---------------------------------- */
+console.log('\n[the meniscus: wetting or not]');
 (function () {
   /*
-   * Плоский сосуд с вертикальными стенками. Меряем, насколько поверхность
-   * у стенки выше середины. Смачивающая жидкость должна лезть вверх,
-   * несмачивающая (ртуть, краевой угол 140°) — отступать вниз.
+   * A flat vessel with vertical walls. We measure how much higher the surface is
+   * at the wall than in the middle. A wetting liquid should climb upwards, a
+   * non-wetting one (mercury, contact angle 140°) should retreat downwards.
    */
   function meniscus(adh, coh, steps) {
     var W = 2, H = 2.4, cell = 0.02, dp = 0.045;
@@ -673,34 +673,34 @@ console.log('\n[мениск: смачивает или нет]');
     var mid = 0, k = 0;
     for (c = 6; c < cols - 6; c++) { mid += top[c]; k++; }
     mid /= k;
-    return { rise: (mid - edge) * 1000, nan: f.hasNaN() };   // мм, + = выше у стенки
+    return { rise: (mid - edge) * 1000, nan: f.hasNaN() };   // mm, + = higher at the wall
   }
 
   var wet = meniscus(1.0, 5, 600);
   var dry = meniscus(-0.4, 33, 600);
   var none = meniscus(0, 5, 600);
 
-  ok('смачивающая жидкость поднимается у стенки', wet.rise > 5 && !wet.nan,
-     'мениск ' + wet.rise.toFixed(0) + ' мм');
-  ok('несмачивающая отступает от стенки', dry.rise < -25 && !dry.nan,
-     'мениск ' + dry.rise.toFixed(0) + ' мм');
-  ok('знак мениска определяется смачиванием', wet.rise > none.rise && none.rise > dry.rise,
-     'смачивает ' + wet.rise.toFixed(0) + ' > никак ' + none.rise.toFixed(0) +
-     ' > не смачивает ' + dry.rise.toFixed(0) + ' мм');
+  ok('a wetting liquid rises at the wall', wet.rise > 5 && !wet.nan,
+     'meniscus ' + wet.rise.toFixed(0) + ' mm');
+  ok('a non-wetting one retreats from the wall', dry.rise < -25 && !dry.nan,
+     'meniscus ' + dry.rise.toFixed(0) + ' mm');
+  ok('the sign of the meniscus is set by the wetting', wet.rise > none.rise && none.rise > dry.rise,
+     'wets ' + wet.rise.toFixed(0) + ' > neutral ' + none.rise.toFixed(0) +
+     ' > does not wet ' + dry.rise.toFixed(0) + ' mm');
 
   /*
-   * Подъём обязан останавливаться. Без ограничителя сила линии контакта
-   * превышала тяжесть, равновесия не было в принципе, и вода уползала по
-   * стене на всю высоту сосуда — мениск доходил до 2.5 м.
+   * The climb is bound to stop. Without a limiter the contact line force exceeded
+   * gravity, there was no equilibrium in principle, and the water crawled up the
+   * wall for the whole height of the vessel — the meniscus reached 2.5 m.
    */
   var lo = meniscus(1.0, 5, 600), hi = meniscus(1.0, 5, 2400);
-  ok('подъём останавливается, а не ползёт бесконечно',
+  ok('the climb stops instead of creeping forever',
      Math.abs(hi.rise) < 200 && !hi.nan,
-     '10 с: ' + lo.rise.toFixed(0) + ' мм, 40 с: ' + hi.rise.toFixed(0) + ' мм');
+     '10 s: ' + lo.rise.toFixed(0) + ' mm, 40 s: ' + hi.rise.toFixed(0) + ' mm');
 })();
 
-/* ---------- 17. сифон ------------------------------------------------- */
-console.log('\n[сифон: заполненный течёт, пустой не самозапускается]');
+/* ---------- 17. the siphon -------------------------------------------- */
+console.log('\n[the siphon: a primed one flows, an empty one does not self-start]');
 (function () {
   function make(primed) {
     var W = 8, H = 4.5, cell = 0.025, dp = 0.046875;
@@ -755,21 +755,21 @@ console.log('\n[сифон: заполненный течёт, пустой не
 
   var wet = make(true), ws = wet.source(), wr = wet.receiver();
   for (var t = 0; t < 600; t++) wet.f.step(1 / 60);
-  ok('затравленный сифон переносит воду из верхнего бака',
+  ok('a primed siphon carries water out of the upper tank',
      wet.source() < ws - 80 && wet.receiver() > wr + 250,
-     'источник ' + (wet.source() - ws) + ', приёмник +' + (wet.receiver() - wr));
-  ok('столб воды в верхней части сифона не рвётся', wet.crest() > 300 && !wet.f.hasNaN(),
-     wet.crest() + ' частиц в верхнем участке');
+     'source ' + (wet.source() - ws) + ', receiver +' + (wet.receiver() - wr));
+  ok('the column of water in the upper part of the siphon does not break', wet.crest() > 300 && !wet.f.hasNaN(),
+     wet.crest() + ' particles in the upper section');
 
   var dry = make(false), ds = dry.source(), dr = dry.receiver();
   for (t = 0; t < 300; t++) dry.f.step(1 / 60);
-  ok('пустой сифон не запускается без затравки',
+  ok('an empty siphon does not start without priming',
      dry.crest() === 0 && Math.abs(dry.source() - ds) <= 2 && Math.abs(dry.receiver() - dr) <= 2,
-     'источник ' + (dry.source() - ds) + ', приёмник ' + (dry.receiver() - dr));
+     'source ' + (dry.source() - ds) + ', receiver ' + (dry.receiver() - dr));
 })();
 
-/* ---------- 18. производительность ------------------------------------ */
-console.log('\n[производительность]');
+/* ---------- 18. performance ------------------------------------------- */
+console.log('\n[performance]');
 (function () {
   var f = damResult;
   var t0 = process.hrtime.bigint();
@@ -777,20 +777,20 @@ console.log('\n[производительность]');
   for (var s = 0; s < N; s++) f.step(1 / 60);
   var ms = Number(process.hrtime.bigint() - t0) / 1e6 / N;
   var per = ms / f.n * 1000;
-  console.log('  ' + f.n + ' частиц: ' + ms.toFixed(2) + ' мс/кадр, ' +
-              per.toFixed(2) + ' мкс на частицу');
+  console.log('  ' + f.n + ' particles: ' + ms.toFixed(2) + ' ms/frame, ' +
+              per.toFixed(2) + ' us per particle');
   /*
-   * Сторож грубых регрессий, а не бюджет кадра. Порог намеренно широкий:
-   * на этой машине один и тот же код показывал от 2.4 до 8.7 мкс на
-   * частицу в зависимости от фоновой загрузки — при открытом браузере с
-   * рабочими потоками счёт идёт втрое медленнее. Узкий порог падал бы от
-   * шума, а не от ошибки, а тест, падающий случайно, хуже отсутствующего.
-   * Настоящие сравнения производительности делает test/bench.js, и только
-   * внутри одного запуска.
+   * A watchdog for gross regressions, not a frame budget. The threshold is
+   * deliberately wide: on this machine the very same code showed from 2.4 to 8.7 us
+   * per particle depending on the background load — with a browser open running
+   * worker threads the count goes three times slower. A narrow threshold would fail
+   * from noise rather than from a bug, and a test that fails at random is worse than
+   * no test at all. The real performance comparisons are done by test/bench.js, and
+   * only within a single run.
    */
-  console.log('  в 12 мс физики влезает ~' + Math.round(12 / per * 1000) + ' частиц (node)');
-  ok('нет грубой регрессии производительности', per < 20, per.toFixed(2) + ' мкс/частицу');
+  console.log('  ~' + Math.round(12 / per * 1000) + ' particles fit into 12 ms of physics (node)');
+  ok('no gross performance regression', per < 20, per.toFixed(2) + ' us/particle');
 })();
 
-console.log('\n' + (fails ? fails + ' из ' + checks + ' проверок ПРОВАЛЕНО' : 'все ' + checks + ' проверок пройдены'));
+console.log('\n' + (fails ? fails + ' of ' + checks + ' checks FAILED' : 'all ' + checks + ' checks passed'));
 process.exit(fails ? 1 : 0);

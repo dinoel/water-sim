@@ -1,525 +1,527 @@
-# Симулятор воды
+# Water simulator
 
-Двумерная жидкость, вид сбоку. Вода льётся из крана, вы рисуете стены мышью —
-вода наливается, переливается, срывается струёй и пенится.
+A two-dimensional liquid, seen from the side. Water pours from a tap, you draw walls
+with the mouse — the water fills up, spills over, breaks into a jet and foams.
 
-Открывается двойным щелчком по `index.html`, без сервера и сборки.
-Нужен браузер с WebGL2; если его нет, включается упрощённый режим на canvas 2D.
+It opens by double-clicking `index.html`, with no server and no build step.
+A browser with WebGL2 is needed; if there is none, a simplified canvas 2D mode kicks in.
 
-Для многопоточного режима нужен сервер (см. ниже):
+The multi-threaded mode needs a server (see below):
 
 ```bash
 python serve.py
 ```
 
-### Скорость времени
+### Time speed
 
-Ползунок **«Скорость времени»** управляет временем всей сцены, а не только
-скоростью частиц. При `0.25×` в четыре раза медленнее работают вода, кран,
-пена, брызги и анимация рендера. Решатель сохраняет устойчивый шаг `1/60`, а
-промежуточные кадры строятся по скоростям частиц, поэтому замедление выглядит
-плавно, как замедленная съёмка, а не как серия редких скачков.
+The **Time speed** slider controls the time of the whole scene, not just the speed of
+the particles. At `0.25×` the water, the tap, the foam, the spray and the render
+animation all run four times slower. The solver keeps a stable step of `1/60`, and the
+intermediate frames are built from the particle velocities, so the slowdown looks
+smooth, like slow-motion footage, rather than a series of rare jumps.
 
-## Физика
+## Physics
 
-Ядро — **Position Based Fluids** (Macklin & Müller, SIGGRAPH 2013). Частицы
-сначала двигаются свободно под действием сил, затем их положения проецируются
-на ограничение постоянной плотности. Несжимаемость получается без жёсткого
-ограничения на шаг по времени, в отличие от классического WCSPH.
+The core is **Position Based Fluids** (Macklin & Müller, SIGGRAPH 2013). The particles
+first move freely under the forces, and then their positions are projected onto a
+constant-density constraint. Incompressibility is obtained without a stiff limit on the
+time step, unlike in classical WCSPH.
 
-Что считается сверху:
+What is computed on top of that:
 
-| Явление | Как | Что даёт на экране |
+| Phenomenon | How | What it gives on screen |
 |---|---|---|
-| Несжимаемость | проекция ограничения `C = ρ/ρ₀ − 1`, ядра Poly6/Spiky в **двумерной** нормировке | вода держит объём, уровни в сообщающихся сосудах сравниваются |
-| Слипание в комки | artificial pressure `s_corr` | частицы не собираются в цепочки |
-| Вязкость | XSPH | струя не рассыпается в пыль |
-| Мелкие вихри | vorticity confinement (Fedkiw) | завихрения не гаснут численно |
-| Поверхностное натяжение | когезия + член кривизны (Akinci) | капли, мениск, «толстая» струя |
-| Смачивание | адгезия к стенке по SDF | вода стекает по стенке, а не отрывается |
-| Стенки | поле расстояний + граничный член плотности | вода не липнет и не отскакивает от стен |
-| Пена, брызги, пузырьки | критерий захваченного воздуха (Ihmsen, 2012) | тип частицы определяется тем, сколько воды вокруг |
-| Полёт брызг | квадратичное сопротивление воздуха, обратное размеру капли | мелкие капли оседают у всплеска, крупные летят далеко |
+| Incompressibility | projection of the constraint `C = ρ/ρ₀ − 1`, Poly6/Spiky kernels in **two-dimensional** normalisation | the water holds its volume, levels in communicating vessels even out |
+| Clumping | artificial pressure `s_corr` | particles do not gather into chains |
+| Viscosity | XSPH | the jet does not crumble into dust |
+| Small eddies | vorticity confinement (Fedkiw) | swirls are not damped numerically |
+| Surface tension | cohesion + the curvature term (Akinci) | droplets, meniscus, a "thick" jet |
+| Wetting | adhesion to a wall via the SDF | the water runs down a wall instead of tearing away |
+| Walls | a distance field + a boundary density term | the water neither sticks to nor bounces off the walls |
+| Foam, spray, bubbles | the trapped-air criterion (Ihmsen, 2012) | the type of a particle is decided by how much water surrounds it |
+| Flight of spray | quadratic air drag, inversely proportional to droplet size | small droplets settle by the splash, large ones fly far |
 
-### Три вещи, которые пришлось откалибровать, а не подобрать
+### Three things that had to be calibrated rather than guessed
 
-**Равновесная плотность ρ₀** не захардкожена, а измеряется при запуске суммой
-ядра по идеальной гексагональной упаковке с шагом `dp`. Поэтому размер частиц
-и радиус ядра можно менять свободно — константы согласуются сами.
+**The equilibrium density ρ₀** is not hardcoded but measured at start-up as a sum of the
+kernel over ideal hexagonal packing with spacing `dp`. So the particle size and the
+kernel radius can be changed freely — the constants agree with each other by themselves.
 
-**Плотность у стенки.** За стенкой жидкости нет, и у пристеночной частицы
-ядро срезано. Доля срезанного считается численным интегралом ядра по
-полуплоскости (таблица строится при инициализации), поэтому давление у
-границы физически корректно.
+**The density at a wall.** There is no liquid behind a wall, and the kernel of a
+near-wall particle is cut off. The fraction cut off is computed as a numerical integral
+of the kernel over the half-plane (the table is built at initialisation), so the
+pressure at the boundary is physically correct.
 
-**Пристеночный отступ.** На каком расстоянии от стенки лежит равновесный слой
-воды — решается численно: ищем `d`, при котором сумма «реальные соседи +
-граничный член» равна ровно ρ₀. Взятый на глаз отступ давал каждой
-пристеночной частице систематическую ошибку плотности, решатель постоянно её
-«исправлял» и накачивал воду энергией — вода кипела.
+**The near-wall offset.** At what distance from a wall the equilibrium layer of water
+lies is solved numerically: we look for the `d` at which the sum of "real neighbours +
+the boundary term" equals exactly ρ₀. An offset taken by eye gave every near-wall
+particle a systematic density error, the solver kept "correcting" it and pumped the
+water full of energy — the water boiled.
 
-### Сообщающиеся сосуды и напор
+### Communicating vessels and head
 
-Одинаковый уровень — условие **гидростатического** равновесия, когда приток
-выключен и течение затихло. Если кран льёт в один стакан, уровни вправе
-различаться: перепад давления `ρgΔh` как раз проталкивает воду через узкую
-трубу и покрывает потери напора на вязкость и стенки.
+An equal level is the condition of **hydrostatic** equilibrium, when the inflow is off
+and the flow has died down. If the tap pours into one beaker, the levels have every
+right to differ: the pressure difference `ρgΔh` is exactly what pushes the water through
+the narrow pipe and covers the head losses on viscosity and on the walls.
 
-Для проверки покоя есть отдельная длинная U-труба. Начальный перепад 28 см
-после 10 секунд сходится примерно до 1.6 см при шаге частиц 4.7 см, а средняя
-скорость в трубе падает ниже 1 см/с. Тест требует точность лучше половины ряда
-частиц. Для этого CFM-релаксация ограничения плотности уменьшена с `3e-4` до
-`1e-4`: прежнее значение делало столб жидкости излишне сжимаемым и оставляло
-несколько сантиметров ложного напора.
+For checking the state of rest there is a separate long U-pipe. An initial difference of
+28 cm converges after 10 seconds to about 1.6 cm at a particle spacing of 4.7 cm, and
+the mean velocity in the pipe drops below 1 cm/s. The test demands an accuracy better
+than half a particle row. For this the CFM relaxation of the density constraint was
+reduced from `3e-4` to `1e-4`: the previous value made the column of liquid unduly
+compressible and left several centimetres of false head.
 
-### Сифон
+### The siphon
 
-Сифон работает только после затравки: вся перевёрнутая U-трубка должна быть
-заполнена жидкостью без воздушного разрыва, её вход погружён в верхний бак, а
-выход расположен ниже уровня воды в нём. Пустая трубка сама воду через верх не
-поднимет — это не ошибка симуляции, а обязательное условие настоящего сифона.
+A siphon works only after priming: the whole inverted U-tube must be filled with liquid
+with no air gap, its inlet submerged in the upper tank and its outlet placed below the
+water level in it. An empty tube will not lift water over the top by itself — this is
+not a bug in the simulation but a mandatory condition of a real siphon.
 
-Для затравки выберите инструмент **«Сифон»** (`6`) и один раз нажмите внутри
-трубки. Он заполняет выбранной жидкостью только связанный узкий канал. После
-этого специальная проекция давления в канале согласует скорость всего столба,
-передаёт разрежение через верхнее колено и считает напор по разнице свободных
-поверхностей двух баков. Когда столб рвётся или вход выходит из воды, перенос
-останавливается. Регрессионный тест отдельно требует, чтобы заполненный сифон
-переносил воду, а пустой не запускался сам.
+To prime it, pick the **Siphon** tool (`6`) and click once inside the tube. It fills only
+the connected narrow channel with the selected liquid. After that a special pressure
+projection in the channel matches the velocity of the whole column, transmits the
+rarefaction through the upper elbow and computes the head from the difference of the free
+surfaces of the two tanks. When the column breaks or the inlet comes out of the water,
+the transfer stops. A regression test separately demands that a filled siphon carries
+water and an empty one does not start by itself.
 
-Для быстрой проверки есть готовая сцена **«Сифон»**: верхний бак, нижний
-приёмник и вся U-трубка уже заполнены водой, поэтому поток запускается сразу.
+For a quick check there is a ready-made **Siphon** scene: the upper tank, the lower
+receiver and the whole U-tube are already filled with water, so the flow starts at once.
 
-## Жидкости
+## Liquids
 
-Льют не только воду. Каждая жидкость меняет и физику, и вид:
+It is not only water that gets poured. Every liquid changes both the physics and the look:
 
-| | плотность, кг/м³ | вязкость, Па·с | натяжение, Н/м | краевой угол |
+| | density, kg/m³ | viscosity, Pa·s | tension, N/m | contact angle |
 |---|---|---|---|---|
-| Вода | 998 | 0.0010 | 0.072 | ~20°, смачивает |
-| Масло | 915 | 0.0800 | 0.032 | ~10°, смачивает сильно |
-| Пиво | 1010 | 0.0018 | 0.045 | ~25° |
-| Ртуть | 13534 | 0.0015 | 0.486 | ~140°, **не** смачивает |
+| Water | 998 | 0.0010 | 0.072 | ~20°, wets |
+| Oil | 915 | 0.0800 | 0.032 | ~10°, wets strongly |
+| Beer | 1010 | 0.0018 | 0.045 | ~25° |
+| Mercury | 13534 | 0.0015 | 0.486 | ~140°, does **not** wet |
 
-Отсюда всё остальное следует само: масло всплывает и течёт лениво; ртуть
-проваливается сквозь воду, собирается в шарики (натяжение в 6.7 раза выше
-воды) и даёт выпуклый мениск, потому что прилипание к стенке у неё
-**отрицательное**; пиво по плотности почти вода и потому с ней смешивается,
-зато его пена живёт секундами, а не долями.
+Everything else follows from this on its own: oil floats up and flows lazily; mercury
+drops straight through water, gathers into beads (its tension is 6.7 times that of
+water) and gives a convex meniscus, because its adhesion to a wall is **negative**; beer
+is almost water in density and therefore mixes with it, while its foam lives for seconds
+rather than fractions of one.
 
-Ртуть ещё и рисуется иначе: она не прозрачна вовсе, это зеркало с
-отражательной способностью 0.73 и узким резким бликом. Остальные три —
-прозрачные, у каждой свои коэффициенты поглощения, отсюда бирюза, оливковый
-и янтарный без всякой заливки цветом.
+Mercury is also drawn differently: it is not transparent at all, it is a mirror with a
+reflectivity of 0.73 and a narrow sharp highlight. The other three are transparent, each
+with its own absorption coefficients, hence the turquoise, the olive and the amber with
+no colour fill at all.
 
-### Смачивание и мениск
+### Wetting and the meniscus
 
-Смачивание — сила **линии контакта**, а не прижатие к стенке. Первая версия
-тянула частицу по нормали к стенке; нормаль перпендикулярна ей и поднять
-воду не может, а ограничение тут же возвращает частицу на равновесный
-отступ. Замер это и показал: мениск не зависел от ползунка вовсе —
-1.00 давало −14 мм, 0.00 давало −11 мм, −0.40 давало −13 мм. Ползунок был
-украшением.
+Wetting is the force of the **contact line**, not a pressing against the wall. The first
+version pulled a particle along the normal to the wall; the normal is perpendicular to it
+and cannot lift the water, and the constraint immediately returns the particle to the
+equilibrium offset. Measurement showed exactly that: the meniscus did not depend on the
+slider at all — 1.00 gave −14 mm, 0.00 gave −11 mm, −0.40 gave −13 mm. The slider was
+decoration.
 
-Теперь сила направлена **вдоль** стенки и приложена только там, где
-свободная поверхность её встречает. Знак берётся у коэффициента: вода и
-масло ползут вверх, ртуть с краевым углом 140° отступает вниз и даёт
-выпуклый мениск.
+Now the force is directed **along** the wall and applied only where the free surface
+meets it. The sign is taken from the coefficient: water and oil creep upwards, mercury
+with its contact angle of 140° retreats downwards and gives a convex meniscus.
 
-Две ловушки, обе найдены замером:
+Two traps, both found by measurement:
 
-**Вес должен быть колоколом по плотности.** Сначала он был «чем меньше
-соседей, тем сильнее» — то есть чем выше плёнка вскарабкалась, тем крепче
-её тянуло дальше. Обратная связь положительная: до порога не двигалось
-ничего, а за порогом вода уползала по стене на 2.5 метра, на всю высоту
-сосуда. Колокол оставляет силу у самой линии контакта, поднявшаяся плёнка
-из него выпадает, и подъём сам останавливается.
+**The weight has to be a bell in the density.** At first it was "the fewer the
+neighbours, the stronger" — that is, the higher the film had climbed, the harder it was
+pulled further. The feedback is positive: below the threshold nothing moved at all, and
+above it the water crawled up the wall for 2.5 metres, the whole height of the vessel.
+The bell leaves the force right at the contact line, a film that has risen falls out of
+it, and the climb stops on its own.
 
-**Сила не должна превышать тяжесть.** Иначе равновесия нет в принципе.
-Ограничитель стоит на 0.92g, и тест требует, чтобы за 40 секунд мениск не
-разъехался.
+**The force must not exceed gravity.** Otherwise there is no equilibrium in principle.
+The limiter sits at 0.92g, and the test demands that the meniscus does not run away over
+40 seconds.
 
-Честная оговорка про масштаб: настоящий мениск воды — около 3 мм, это
-полпикселя при 160 px/м, тогда как одна частица здесь 45 мм. Видимый мениск
-у воды при таком разрешении недостижим, и это не недоделка, а предел
-дискретизации: чтобы поднять воду заметно, силу пришлось бы сделать больше
-тяжести — а тогда, как показано выше, равновесия не существует. У ртути
-эффект виден хорошо (−71 мм, дюжина пикселей), потому что у неё краевой
-угол действительно крайний.
+An honest caveat about scale: a real water meniscus is about 3 mm, which is half a pixel
+at 160 px/m, whereas one particle here is 45 mm. A visible meniscus for water at such a
+resolution is unattainable, and this is not a shortcoming but the limit of the
+discretisation: to lift the water noticeably the force would have to be made larger than
+gravity — and then, as shown above, no equilibrium exists. For mercury the effect is
+clearly visible (−71 mm, a dozen pixels), because its contact angle really is extreme.
 
-И ещё: сочетание «смачивание на максимум, натяжение на минимум» —
-единственное, при котором мениск не может возникнуть в принципе. Форму
-мениска держит именно поверхностное натяжение; без него держать нечем.
+And one more thing: the combination "wetting at maximum, tension at minimum" is the one
+setting in which a meniscus cannot arise at all. It is surface tension that holds the
+shape of a meniscus; without it there is nothing to hold it with.
 
-### Как получается расслоение
+### How the stratification comes about
 
-Ограничение плотности держит **равномерный шаг частиц** и про массу ничего
-не знает. Поэтому вес вводится множителем к тяжести: тяжёлую жидкость тянет
-вниз сильнее, чем её поддерживает давление окружения, — она тонет.
+The density constraint holds a **uniform particle spacing** and knows nothing about mass.
+So the weight is introduced as a multiplier on gravity: a heavy liquid is pulled down
+harder than the pressure of its surroundings supports it — and it sinks.
 
-Две вещи здесь неочевидны, и обе нашлись проверками.
+Two things here are not obvious, and both were found by checks.
 
-**Локальный Архимед не работает.** Первая версия считала честную формулу
-`a = g·(ρ_окружения/ρ_частицы − 1)` по соседям. Числа верные, но сила
-возникает лишь на границе раздела: внутри капли соседи свои, и она
-обнуляется. Капля масла радиусом 28 см получала в среднем 0.07 м/с² вместо
-0.9 и не всплывала вовсе. Множитель к тяжести действует на весь объём сразу.
+**A local Archimedes force does not work.** The first version computed the honest formula
+`a = g·(ρ_surroundings/ρ_particle − 1)` over the neighbours. The numbers are right, but
+the force arises only at an interface: inside a drop the neighbours are its own, and it
+cancels. A drop of oil of radius 28 cm got 0.07 m/s² on average instead of 0.9 and did
+not float up at all. A multiplier on gravity acts on the whole volume at once.
 
-**Опора — медиана, а не среднее.** Ртуть тяжелее воды в 13.6 раза и одна
-утаскивает среднее так далеко, что масло и вода обе оказываются легче опоры
-впятеро, обе упираются в ограничитель и становятся неразличимы: слои встают
-в случайном порядке. Медиана к выбросам нечувствительна. Она же даёт важное
-свойство: одна жидкость сама по себе получает ровно `g` при любой плотности,
-и чистая ртуть не плещется как на планете с четырёхкратной тяжестью. Тест
-требует этого **побитово**.
+**The reference is the median, not the mean.** Mercury is 13.6 times heavier than water
+and on its own drags the mean so far that oil and water both turn out five times lighter
+than the reference, both hit the limiter and become indistinguishable: the layers settle
+in a random order. The median is insensitive to outliers. It also gives an important
+property: one liquid on its own gets exactly `g` at any density, and pure mercury does
+not slosh as though on a planet with four times the gravity. The test demands this
+**bit for bit**.
 
-**Несмешиваемость** — не отдельный механизм: своё со своим держится
-натяжением вшестеро сильнее, чем с чужим, ровно как межфазное натяжение
-ниже собственного.
+**Immiscibility** is not a separate mechanism: like holds on to like with six times the
+tension it holds on to the other, exactly as interfacial tension is lower than the
+tension of each liquid.
 
-Честная оговорка: перепад весов усилен вчетверо и ограничен. Теория даёт
-для капли масла в воде скорость всплытия ~0.34 м/с (число Атвуда 0.043),
-то есть расслоение за секунды; схема при линейном перепаде давала 3 см за
-15 секунд — численная диссипация душит всплытие примерно стократно.
-Проверено, что виновата не вязкость: её снижение вдесятеро ускоряет всплытие
-лишь вдвое. Коэффициент компенсирует затухание, чтобы **исход** был
-физически верным. Знаки и порядок плотностей при этом настоящие.
+An honest caveat: the difference in weights is amplified fourfold and bounded. For a drop
+of oil in water the theory gives a rise speed of ~0.34 m/s (Atwood number 0.043), that is,
+stratification within seconds; the scheme, with a linear difference, gave 3 cm in 15
+seconds — numerical dissipation strangles the rise by roughly a factor of a hundred. It
+has been checked that the viscosity is not to blame: lowering it tenfold speeds the rise
+up only twofold. The coefficient compensates for the damping so that the **outcome** is
+physically correct. The signs and the order of the densities stay the real ones.
 
-### Сверка с экспериментом
+### Checking against experiment
 
-Прорыв плотины — канонический тест, на котором проверяют SPH-решатели.
-Колонна воды ширины L и высоты 2L рушится под своим весом; в безразмерных
-координатах `T = t·√(2g/L)`, `Z = x_фронта/L` опубликованный эксперимент
-(Koshizuka & Oka, 1996) даёт Z ≈ 1.5 / 2.5 / 3.6 при T = 1 / 2 / 3.
+The dam break is the canonical test on which SPH solvers are checked. A column of water
+of width L and height 2L collapses under its own weight; in the dimensionless coordinates
+`T = t·√(2g/L)`, `Z = x_front/L` the published experiment (Koshizuka & Oka, 1996) gives
+Z ≈ 1.5 / 2.5 / 3.6 at T = 1 / 2 / 3.
 
-Решатель попадает в эти значения с ошибкой **6–8 %**, и — что важнее —
-ошибка **падает при измельчении сетки** (7.8 % → 6.2 % → 5.1 %). Это признак
-сходящегося решения, а не удачно подобранных коэффициентов. Проверка входит
-в тесты.
+The solver hits these values with an error of **6–8 %**, and — what matters more — the
+error **falls as the grid is refined** (7.8 % → 6.2 % → 5.1 %). That is the mark of a
+converging solution rather than of well-chosen coefficients. The check is part of the
+tests.
 
-### Почему поверхностное натяжение большое
+### Why the surface tension is large
 
-Свободная струя разгоняется, и раз вода несжимаема, её сечение обязано
-падать как 1/v. У PBF с запретом отрицательного давления такого механизма
-нет: растянутая струя не может стянуться и вместо сужения просто разрежается —
-при натяжении 0.4 плотность в струе падала до **0.28 от ρ₀**, и струя
-расползалась облаком.
+A free jet accelerates, and since water is incompressible its cross-section is bound to
+fall as 1/v. PBF with negative pressure forbidden has no such mechanism: a stretched jet
+cannot draw itself together and, instead of narrowing, simply thins out — at a tension of
+0.4 the density in the jet fell to **0.28 of ρ₀**, and the jet spread apart as a cloud.
 
-Очевидное лекарство — разрешить жидкости тянуть саму себя — проверено и
-отвергнуто: при любом заметном пределе растяжения свободная поверхность
-начинает слипаться (минимальное расстояние между соседями падает до 0.01·dp,
-столб воды выбрасывает сотни частиц). Усиление artificial pressure, которое
-по идее должно от этого защищать, делает только хуже.
+The obvious cure — allowing the liquid to pull on itself — was tried and rejected: at any
+noticeable tension limit the free surface starts sticking together (the minimum distance
+between neighbours falls to 0.01·dp, and a column of water throws out hundreds of
+particles). Strengthening the artificial pressure, which in theory should protect against
+exactly this, only makes it worse.
 
-Работает другое, и оно физически и есть причина связности струи —
-**поверхностное натяжение**. При коэффициенте 5 струя держит ρ ≈ 0.9 и
-сужается, а бассейн от этого не страдает совсем: ровность поверхности и дрейф
-не меняются, зато капля в невесомости становится круглой (вытянутость
-1.74 → 1.13), как ей и положено. Прорыв плотины к натяжению безразличен —
-фронт совпадает с экспериментом при любом его значении.
+Something else works, and it is physically the very reason a jet holds together —
+**surface tension**. At a coefficient of 5 the jet holds ρ ≈ 0.9 and narrows, and the
+pool does not suffer from it at all: the flatness of the surface and the drift do not
+change, while a droplet in weightlessness becomes round (elongation 1.74 → 1.13), as it
+should. The dam break is indifferent to the tension — the front matches the experiment at
+any value of it.
 
-### Порог устойчивости
+### The stability threshold
 
-Меньше ~9 проекций за кадр — глубокая колонна воды недосходится и начинает
-выбрасывать частицы вверх. Порог резкий: 3 подшага × 3 итерации держатся,
-2 × 3 разваливаются. Подшаги при этом важнее итераций. Отсюда дефолт
+Fewer than about 9 projections per frame and a deep column of water does not converge and
+starts throwing particles upwards. The threshold is sharp: 3 substeps × 3 iterations hold,
+2 × 3 fall apart. Substeps matter more than iterations here. Hence the default
 `substeps = 3, iterations = 3`.
 
-Поправка позиции ограничена сверху (0.35·dp за итерацию): без этого сильный
-удар проталкивал частицу сквозь тонкую стенку за её середину, и наружу её
-выбрасывало уже с другой стороны.
+The position correction is bounded from above (0.35·dp per iteration): without this a
+strong impact pushed a particle through a thin wall past its middle, and it was thrown out
+on the other side.
 
-## Рендер
+## The render
 
-Есть два режима графики. **Простой** включён по умолчанию и предназначен для
-слабых видеокарт: однотонный фон, стены из SDF и цветные кружки частиц. В нём
-нет float-буферов, размытия, оптики воды, пены и постобработки — на экране
-остаётся только состояние физического решателя. **Красивый** режим включает
-полный конвейер ниже; переключение происходит на лету и физику не пересоздаёт.
+There are two graphics modes. **Simple** is on by default and is meant for weak graphics
+cards: a plain background, walls from the SDF and coloured circles for the particles. It
+has no float buffers, no blur, no water optics, no foam and no post-processing — what is
+left on screen is only the state of the physics solver. **Pretty** mode switches on the
+full pipeline below; switching happens on the fly and does not recreate the physics.
 
-Частицы не рисуются кружками. Проходы:
+The particles are not drawn as circles. The passes:
 
-1. **сцена** — фон и стены, затенённые прямо из SDF;
-2. **splat** — частицы размазываются гауссианами в float-буфер: R плотность,
-   GB скорость, A вспененность; во второй буфер — доли жидкостей;
-3. **размытие** обоих полей — под ним пропадает дрожание частиц;
-4. **«сколько жидкости выше»** — для затемнения глубины;
-5. **композит** — изоуровень даёт покрытие, псевдовысота `√(D−T)` даёт
-   нормаль, дальше преломление фона с дисперсией, перенос света, отражение
-   по Френелю, блик, пена, каустика. Пишется в HDR-буфер;
-6. **брызги, пена, пузырьки** — спрайтами туда же;
-7. **ореол** — что ярче порога, размывается в четверти разрешения;
-8. **сведение** — плёночная кривая ACES, гамма, виньетка, зерно.
+1. **the scene** — the background and the walls, shaded straight from the SDF;
+2. **splat** — the particles are smeared with gaussians into a float buffer: R the
+   density, GB the velocity, A the foaminess; into a second buffer, the liquid shares;
+3. **the blur** of both fields — under it the jitter of the particles disappears;
+4. **"how much liquid is above"** — for depth darkening;
+5. **the composite** — the isolevel gives the coverage, the pseudo-height `√(D−T)` gives
+   the normal, then refraction of the background with dispersion, transport of light,
+   Fresnel reflection, the highlight, the foam and the caustics. Written into an HDR
+   buffer;
+6. **spray, foam, bubbles** — as sprites into the same buffer;
+7. **the halo** — whatever is brighter than the threshold is blurred at a quarter
+   resolution;
+8. **the merge** — the ACES film curve, gamma, vignette, grain.
 
-### Свет идёт из-за аквариума
+### The light comes from behind the tank
 
-Источник — рассеиватель **позади** сцены, светящий в камеру. Так снимают
-жидкости, и здесь это ещё и физически выгодно: свет идёт сквозь толщу, и
-закон Бугера–Ламберта работает в полную силу. Цвет воды рождается
-поглощением по пути к зрителю, а не подкраской — красный гаснет в двадцать
-раз быстрее синего, и толща на просвет уходит в бирюзу сама.
+The source is a diffuser **behind** the scene, shining into the camera. That is how
+liquids are shot, and here it is physically convenient too: the light goes through the
+body, and the Beer-Lambert law works at full strength. The colour of the water is born of
+absorption on the way to the viewer rather than of tinting — red dies out twenty times
+faster than blue, and the body against the light goes turquoise by itself.
 
-Из этой схемы следует всё остальное:
+Everything else follows from this arrangement:
 
-- рассеяние в толще питается той же панелью — берётся уже преломлённая
-  выборка фона, поэтому камень, закрывающий панель, закрывает и подсветку;
-- отражению почти нечего показывать: комната перед аквариумом тёмная, и
-  окружение приглушено. Интерес держится на просвете, а не на бликах;
-- камень — в основном силуэт. Чтобы он не стал плоской чёрной вырезкой, ему
-  добавлены слабая заливка со стороны камеры и контурный свет: панель шире
-  камня, её свет заходит на кромку с изнанки.
+- the scattering in the body is fed by that same panel — the already refracted sample of
+  the background is taken, so a stone covering the panel covers the backlight too;
+- the reflection has almost nothing to show: the room in front of the tank is dark, and
+  the environment is subdued. The interest rests on the light coming through, not on the
+  highlights;
+- the stone is mostly a silhouette. So that it does not become a flat black cut-out, it is
+  given a weak fill from the camera side and a rim light: the panel is wider than the
+  stone, and its light comes onto the edge from behind.
 
-На панели нарисована решётка переплётов. Без рисунка не было бы видно
-преломления — искажать оказалось бы нечего.
+A lattice of glazing bars is drawn on the panel. Without a pattern the refraction would
+not be visible — there would be nothing to distort.
 
-Здесь же вскрылась ошибка в дисперсии: зелёный канал брался размытым, а
-красный с синим — резкими. На ровном фоне это не читалось, а на контрастной
-решётке дало ядовитую зелёную кайму по всем линиям. Теперь все три канала
-берутся одинаково, разными остаются только смещения — около 1%, как и
-разница показателя преломления воды между красным и фиолетовым.
+It was here too that a bug in the dispersion came to light: the green channel was taken
+blurred while red and blue were sharp. On an even background this did not read, but on the
+contrasty lattice it gave a poisonous green fringe along every line. Now all three
+channels are taken the same way, and only the offsets differ — about 1%, as the difference
+in the refractive index of water between red and violet is.
 
-### Две ошибки, которые видно только на просвете
+### Two bugs that are visible only against the light
 
-**Нить по береговой линии.** Псевдовысота — корень из поля плотности, а у
-корня производная на кромке уходит в бесконечность. Ровно по краю воды
-нормаль разворачивалась скачком, где-то обязательно совпадала с направлением
-на источник и ловила полное зеркало: по всему контуру шла режущая белая нить,
-которую ореол ещё и размазывал. Замер показал 2.46 против 0.44 в тех же
-пикселях при выключенном блике — то есть блик давал пятикратный выброс.
-Наклон нормали теперь ограничен 69° к зрителю: у настоящей воды кромка
-заворачивается плавно, на масштабе мениска, а не разрывом.
+**A thread along the shoreline.** The pseudo-height is the root of the density field, and
+the derivative of a root goes to infinity at the rim. Exactly along the edge of the water
+the normal turned over abruptly, somewhere it was bound to coincide with the direction to
+the source and catch a full mirror: a cutting white thread ran along the whole contour,
+and the halo smeared it as well. Measurement showed 2.46 against 0.44 in the same pixels
+with the highlight switched off — that is, the highlight gave a fivefold spike. The tilt
+of the normal is now limited to 69° to the viewer: in real water the rim curls over
+smoothly, on the scale of the meniscus, not as a discontinuity.
 
-**Тень, которой не может быть.** Панель темнела вокруг камня по расстоянию до
-тела — одинаково во все стороны, включая вверх, и над камнями висели тёмные
-пятна. Затемнение осталось от прежней схемы с лампой спереди. Источник света
-теперь сама панель, и он ЗА камнем: между камнем и зрителем нет поверхности,
-на которую тень могла бы лечь. Подсвеченный сзади предмет даёт чистый
-силуэт, а за переход отвечает контурный свет на кромке.
+**A shadow that cannot exist.** The panel darkened around a stone by the distance to the
+body — the same in all directions, upwards included, and dark patches hung above the
+stones. The darkening was left over from the earlier arrangement with a lamp in front. The
+light source is now the panel itself, and it is BEHIND the stone: between the stone and
+the viewer there is no surface for a shadow to fall on. An object lit from behind gives a
+clean silhouette, and the transition is handled by the rim light on the edge.
 
-### Свет считается в линейных единицах
+### Light is computed in linear units
 
-Это не косметика, а условие правильности. Закон Бугера–Ламберта, рассеяние и
-Френель — законы про поток энергии; в гамма-кодированных числах они попросту
-неверны. Поэтому фон отдаётся в линейном свете, вся физика света идёт над
-ним, и только в самом конце кадр возвращается в гамму.
+This is not cosmetics but a condition of correctness. The Beer-Lambert law, scattering and
+Fresnel are laws about a flow of energy; in gamma-encoded numbers they are simply wrong.
+So the background is handed over in linear light, all the physics of light runs on top of
+it, and only at the very end is the frame returned to gamma.
 
-Переход на линейный свет сразу вскрыл две ошибки, которых в гамме не было
-видно:
+The move to linear light immediately exposed two bugs that were invisible in gamma:
 
-- **Пена светилась.** Её цвет 0.95 задавался как «почти белый», но в
-  линейных единицах вода имеет яркость 0.03, и пена оказалась в тридцать раз
-  ярче. Любой поток превращался в сплошное белое пятно. Пена — не источник
-  света: теперь это альбедо, помноженное на освещённость сцены. То же для
-  брызг и пузырьков.
-- **Рассеяние в толще забивало всё.** Подсветка воды изнутри стояла 1.25 при
-  фоне порядка 0.1 — вода выходила молочной.
+- **The foam glowed.** Its colour of 0.95 was set as "almost white", but in linear units
+  water has a brightness of 0.03, and the foam turned out thirty times brighter. Any flow
+  turned into a solid white patch. Foam is not a light source: it is now an albedo
+  multiplied by the illumination of the scene. The same for spray and bubbles.
+- **Scattering in the body drowned everything.** The internal backlight of the water stood
+  at 1.25 against a background of the order of 0.1 — the water came out milky.
 
-И одна ошибка чисто численная: перевод фона в линейный свет через
-`pow(цвет, 2.2)` давал **NaN**, потому что затенение уводит цвет камня чуть
-ниже нуля, а отрицательное число в дробной степени не определено. Один такой
-пиксель размывался в проходе ореола и рвал кадр чёрными кляксами.
+And one purely numerical bug: converting the background to linear light through
+`pow(colour, 2.2)` gave a **NaN**, because the shading takes the colour of the stone a
+touch below zero, and a negative number to a fractional power is undefined. One such pixel
+was blurred in the halo pass and tore the frame with black blobs.
 
-### Что делает картинку похожей на снимок
+### What makes the picture look like a photograph
 
-**Плёночная кривая.** Раньше света просто упирались в единицу и выглядели
-плоским белым пятном — главная примета «отрендерено». ACES сводит их к
-белому плавно.
+**The film curve.** Highlights used to simply hit one and look like a flat white patch —
+the chief mark of "rendered". ACES brings them to white smoothly.
 
-**Ореол.** Порог подобран замером, а не на глаз: при 1.0 ярче него в кадре не
-оказывалось ничего и свечение вообще не включалось.
+**The halo.** The threshold was picked by measurement rather than by eye: at 1.0 nothing
+in the frame turned out to be brighter than it and the glow never switched on at all.
 
-**Свет из точки с затуханием.** Фон был равномерной заливкой со светлым
-пятном. Теперь это лампа с квадратичным спадом; смягчающая добавка в
-знаменателе — не подгонка, а размер лампы: у точечного источника в его точке
-бесконечность. Числа подобраны на перепад яркости вчетверо между лампой и
-дальним углом.
+**A point light with falloff.** The background used to be a uniform fill with a light
+patch. Now it is a lamp with a quadratic falloff; the softening term in the denominator is
+not a fudge but the size of the lamp: a point source has an infinity at its own point. The
+numbers were chosen for a fourfold brightness difference between the lamp and the far
+corner.
 
-**Капиллярная рябь.** Гладкой воды не бывает, и именно мелкая рябь даёт то
-дробное мерцание, по которому глаз опознаёт жидкость. Две октавы шума,
-снесённые полем скоростей — рябь живёт на потоке, а не мерцает на месте.
+**Capillary ripple.** Smooth water does not exist, and it is exactly the fine ripple that
+gives the fractional shimmer by which the eye recognises a liquid. Two octaves of noise,
+carried by the velocity field — the ripple lives on the flow rather than shimmering in
+place.
 
-**Отражать есть что.** Вода почти не имеет своего цвета и живёт тем, что
-показывает вокруг, поэтому вместо градиента в отражении лежит грубая
-«комната»: пол, потолок, полоса окна и две лампы.
+**There is something to reflect.** Water has almost no colour of its own and lives by
+showing what is around it, so instead of a gradient the reflection holds a rough "room":
+a floor, a ceiling, a strip of window and two lamps.
 
-### Почему падающая струя вытянута
+### Why a falling jet is stretched
 
-Кляксы вытягиваются вдоль скорости, и это не украшательство. Кран выпускает
-ряды частиц через равный **путь**, поэтому на разгоне ряды расходятся: при
-падении с 3.5 м расстояние между ними растёт с 6 до 25 пикселей. Поле
-плотности проваливается ниже изоуровня, и струя просто перестаёт рисоваться —
-в первой версии она была невидима. Вытягивание кляксы ровно во столько же
-раз, во сколько разошлись ряды, возвращает поле на место; амплитуду при этом
-гасить нельзя, иначе компенсация неполная. Ниже 1.5 м/с вытягивания нет
-вовсе, чтобы спокойная вода не раздувалась на экране.
+The blobs are stretched along the velocity, and this is not embellishment. The tap emits
+rows of particles every equal **path**, so under acceleration the rows spread apart: over
+a fall of 3.5 m the distance between them grows from 6 to 25 pixels. The density field
+falls below the isolevel, and the jet simply stops being drawn — in the first version it
+was invisible. Stretching a blob by exactly the same factor as the rows have spread puts
+the field back; the amplitude must not be damped while doing so, or the compensation is
+incomplete. Below 1.5 m/s there is no stretching at all, so that calm water does not swell
+up on screen.
 
-Константы сплата заданы в JS и подставляются в текст шейдера, поэтому тест в
-node считает поле ровно теми же формулами, которыми его складывает GPU.
+The splat constants are defined in JS and substituted into the text of the shader, so the
+test in node computes the field by exactly the same formulas the GPU sums it with.
 
-Цвет воды не задан краской. Заданы настоящие коэффициенты поглощения воды
-(0.45 / 0.075 / 0.025 1/м): красный гаснет почти в двадцать раз быстрее
-синего — отсюда бирюза на глубине. По той же причине фон сделан освещённым:
-прозрачная вода на чёрном фоне физически и должна быть чёрной.
+The colour of the water is not set by paint. What is set are the real absorption
+coefficients of water (0.45 / 0.075 / 0.025 1/m): red dies out almost twenty times faster
+than blue — hence the turquoise at depth. For the same reason the background is made lit:
+transparent water against a black background physically ought to be black.
 
-## Управление
+## Controls
 
 | | |
 |---|---|
-| `1`…`6` | стена, ластик, вода, кран, толкать, затравка сифона |
-| правая кнопка | стирать |
-| `Пробел` | пауза |
-| `C` / `X` | слить воду / стереть стены |
-| `F` | кран вкл-выкл |
-| `[` `]` | размер кисти |
-| `H` | скрыть интерфейс |
+| `1`…`6` | wall, eraser, water, tap, push, siphon priming |
+| right button | erase |
+| `Space` | pause |
+| `C` / `X` | drain the water / erase the walls |
+| `F` | tap on-off |
+| `[` `]` | brush size |
+| `H` | hide the interface |
 
-Все параметры — физики, крана и вида воды — меняются ползунками на лету.
+All the parameters — of the physics, the tap and the look of the water — are changed with
+the sliders on the fly.
 
-## Тесты
+## Tests
 
 ```bash
-node test/test.js       # 73 проверки физики и рендера
-node test/parallel.js   # многопоточность: побитовое совпадение с одним потоком
-node test/bench.js      # разбор шага по частям
+node test/test.js       # 73 checks of the physics and the render
+node test/parallel.js   # multi-threading: a bit-for-bit match with a single thread
+node test/bench.js      # a breakdown of the step by parts
 ```
 
-Число шагов и плотность в многопоточном тесте задаются переменными среды:
-`STEPS=500 DP=0.026 node test/parallel.js`.
+The number of steps and the density in the multi-threaded test are set by environment
+variables: `STEPS=500 DP=0.026 node test/parallel.js`.
 
-73 проверки без браузера: нормировка ядер, граничный интеграл, измеренная ρ₀,
-расслоение жидкостей (масло всплывает, ртуть тонет, пиво с водой не
-расходится, три слоя встают по плотности),
-SDF и нормали, гидростатика (вода в покое не течёт и не сжимается с глубиной),
-сообщающиеся сосуды, длинная U-труба с точностью до половины ряда частиц,
-затравленный и пустой сифон,
-отсутствие прострела тонкой стенки, наполнение бака
-краном до отказа, рисование стены прямо по воде, связность и видимость струи
-на разгоне до 10 м/с на всех трёх уровнях качества, сходимость к
-эксперименту Koshizuka & Oka, и сторож производительности.
+73 checks without a browser: normalisation of the kernels, the boundary integral, the
+measured ρ₀, stratification of the liquids (oil floats up, mercury sinks, beer and water
+do not separate, three layers settle by density),
+the SDF and the normals, hydrostatics (water at rest neither flows nor compresses with
+depth), communicating vessels, the long U-pipe to within half a particle row, the primed
+and the empty siphon,
+the absence of shooting through a thin wall, filling a tank with the
+tap to the brim, drawing a wall straight over the water, the connectedness and visibility
+of a jet under acceleration up to 10 m/s at all three quality levels, convergence to the
+Koshizuka & Oka experiment, and a performance watchdog.
 
-## Производительность
+## Performance
 
 ```bash
 node test/bench.js
 ```
 
-Порядка 2.5–3 мкс на частицу за кадр; в 12 мс бюджета физики помещается
-~4000–4700 частиц. Масштабирование линейное по числу частиц. Сравнивать имеет
-смысл только числа из одного запуска: загрузка машины меняет абсолютные
-значения в полтора-два раза, поэтому бенчмарк берёт минимум по раундам.
+Of the order of 2.5–3 µs per particle per frame; ~4000–4700 particles fit into a 12 ms
+physics budget. The scaling is linear in the number of particles. Only numbers from the
+same run are worth comparing: the load on the machine changes the absolute values by a
+factor of one and a half to two, which is why the benchmark takes the minimum over the
+rounds.
 
-Куда уходит время (на кадр, 3 подшага × 3 итерации):
+Where the time goes (per frame, 3 substeps × 3 iterations):
 
-| | доля |
+| | share |
 |---|---|
-| 9 итераций решателя (плотность + поправка позиции) | ~65 % |
-| поиск соседей, сортировка, граница ×3 | ~18 % |
-| завихрённость, вязкость, натяжение, пена | ~17 % |
+| 9 solver iterations (density + position correction) | ~65 % |
+| neighbour search, sorting, boundary ×3 | ~18 % |
+| vorticity, viscosity, tension, foam | ~17 % |
 
-Что дало ускорение (суммарно около трети):
+What gave the speed-up (about a third in total):
 
-- **поиск соседей по половине окрестности** — пара i–j проверяется один раз и
-  записывается в оба списка: вдвое меньше вычислений расстояния;
-- **частицы физически переупорядочиваются** по ячейкам сетки каждый кадр,
-  так что соседи лежат рядом в памяти;
-- **кэш градиента между двумя проходами итерации** — позиции внутри итерации
-  не меняются, поэтому второй проход не считает корень и ядро заново;
-- **слияние четырёх проходов** сил второго порядка в два: они обходили одни и
-  те же списки соседей и считали одни и те же расстояния;
-- **граница только для пристеночных частиц** — в открытом бассейне это
-  единицы процентов от общего числа.
+- **neighbour search over half the neighbourhood** — a pair i-j is checked once and
+  written into both lists: half as many distance computations;
+- **the particles are physically reordered** by grid cells every frame, so that neighbours
+  lie next to each other in memory;
+- **caching the gradient between the two passes of an iteration** — the positions do not
+  change within an iteration, so the second pass does not recompute the root and the
+  kernel;
+- **merging four passes** of the second order forces into two: they walked the same
+  neighbour lists and computed the same distances;
+- **the boundary only for near-wall particles** — in an open pool that is a few per cent
+  of the total.
 
-Что проверено и отвергнуто: замена градиента Spiky на градиент Poly6 убирает
-из горячего цикла корень и деление и даёт 21 % скорости, но частицы слипаются
-в совпадающие пары (минимальное расстояние 0.02·dp) и столб воды разваливается.
-Причина общая для всех ядер такого вида: градиент «полином от r², умноженный
-на r_vec» обнуляется при r→0, и отталкивания на малых расстояниях просто нет.
+What was tried and rejected: replacing the Spiky gradient with the Poly6 gradient removes
+the root and the division from the hot loop and gives 21 % of speed, but the particles
+stick together into coincident pairs (a minimum distance of 0.02·dp) and a column of water
+falls apart. The reason is common to all kernels of this kind: a gradient of the form "a
+polynomial in r² multiplied by r_vec" vanishes as r→0, and there is simply no repulsion at
+small distances.
 
-Сокращать итерации тоже нельзя: 3×2 вместо 3×3 экономит 22 %, но дрейф стоячей
-воды вырастает с 1.4 до 19 мм/с, а сжатие у дна удваивается.
+Cutting the iterations is out of the question too: 3×2 instead of 3×3 saves 22 %, but the
+drift of standing water grows from 1.4 to 19 mm/s, and the compression at the bottom
+doubles.
 
-## Многопоточность
+## Multi-threading
 
 ```bash
-python serve.py          # затем http://localhost:8000
+python serve.py          # then http://localhost:8000
 ```
 
-Сервер нужен не «чтобы отдавать файлы», а ради двух заголовков: потоки делят
-данные через `SharedArrayBuffer`, а браузер даёт его только изолированному
-источнику (COOP/COEP). Файл, открытый двойным щелчком, их иметь не может —
-там симулятор просто работает в один поток.
+The server is needed not "to serve files" but for the sake of two headers: the threads
+share data through a `SharedArrayBuffer`, and the browser only hands one out to an
+isolated origin (COOP/COEP). A file opened by double-clicking cannot have them — there the
+simulator simply runs on a single thread.
 
-### Как это устроено
+### How it works
 
-Потоки равноправны и выполняют один и тот же код, поделив частицы на
-непрерывные диапазоны индексов; между фазами стоит барьер на `Atomics`.
-Это возможно потому, что каждая фаза пишет **только** в ячейки своих частиц.
-Барьер ставится там, где фаза читает чужое, а следующая это чужое пишет —
-например, между поправкой позиции (читает чужие позиции) и её применением
-(эти позиции меняет).
+The threads are equal and run the same code, having split the particles into contiguous
+ranges of indices; between the phases stands a barrier on `Atomics`.
+This is possible because every phase writes **only** into the cells of its own particles.
+A barrier is placed where a phase reads what belongs to others and the next one writes it —
+for example, between the position correction (which reads the positions of others) and its
+application (which changes those positions).
 
-Главный поток физику не считает вообще. Он раздаёт команду «шаг», а рисует
-по снимку предыдущего состояния — счёт и отрисовка идут одновременно, и
-интерфейс не замирает, даже когда физика не успевает.
+The main thread does not compute physics at all. It hands out the "step" command and
+draws from a snapshot of the previous state — the solve and the drawing go on at once, and
+the interface does not freeze even when the physics cannot keep up.
 
-**Проверка — побитовым совпадением.** `node test/parallel.js` прогоняет одну
-и ту же сцену в 1, 2, 4, 6 и 8 потоков и требует, чтобы позиции совпали
-точно, до последнего бита. Любая гонка или запись за пределы своего
-диапазона немедленно разводит результаты — жидкость хаотична, и одна
-неверная цифра в младшем разряде за сотню шагов вырастает до метров.
+**The check is a bit-for-bit match.** `node test/parallel.js` runs the same scene on 1, 2,
+4, 6 and 8 threads and demands that the positions match exactly, to the last bit. Any race
+or write outside its own range immediately drives the results apart — a liquid is chaotic,
+and one wrong digit in the lowest place grows to metres over a hundred steps.
 
-### Что оказалось важным
+### What turned out to matter
 
-**Массивы нельзя переставлять ссылками.** Сортировка частиц по ячейкам
-меняла местами `px` и буфер-дублёр: бесплатно вместо копирования. Но данные
-общие, а ссылки — свои у каждого потока. Стоит главному потоку сделать хоть
-один шаг самому — а он это делает, пока поднимается пул воркеров, — и его
-ссылки разъезжаются с ссылками воркеров: одни пишут в один буфер, другие
-читают из другого.
+**The arrays must not be swapped by reference.** Sorting the particles by cells swapped
+`px` and its double buffer: free instead of copying. But the data is shared, while the
+references belong to each thread. Let the main thread take even one step by itself — and
+it does, while the worker pool is coming up — and its references drift apart from those of
+the workers: some write into one buffer, others read from another.
 
-Коварство в том, что ломается это **через раз**: за шаг перестановок
-несколько, и всё решает их чётность, а сколько кадров займёт старт воркеров —
-как повезёт. Внешне выглядело так, будто вода спустя время начинает течь
-вбок вместо низа. Теперь результат перестановки всегда копируется на место
-(единицы микросекунд), а тесты проверяют и сам инвариант («ни один массив не
-подменён»), и переход «считал сам → подключились воркеры» при нечётном числе
-разогревочных шагов.
+The insidious part is that this breaks **every other time**: there are several permutations
+per step, their parity decides everything, and how many frames the workers take to start is
+a matter of luck. From the outside it looked as though the water, after a while, began to
+flow sideways instead of downwards. Now the result of a permutation is always copied into
+place (a few microseconds), and the tests check both the invariant itself ("not a single
+array was substituted") and the transition "computed alone → the workers joined" with an
+odd number of warm-up steps.
 
-**Ожидание на барьере важнее самого барьера.** Первая версия крутилась в
-цикле, читая общую ячейку вплотную: линия кэша непрерывно гонялась между
-ядрами, и от этого тормозили те потоки, которые ещё считали — суммарная
-работа росла втрое от числа потоков. Если же засыпать сразу, платишь
-пробуждением через ядро ОС, а барьеров за кадр несколько десятков.
-Работает только середина: редкие проверки общей ячейки, разделённые
-растущей локальной паузой.
+**The waiting at a barrier matters more than the barrier itself.** The first version spun
+in a loop reading the shared cell back to back: the cache line was driven between the cores
+without pause, and it was exactly the threads that were still computing that slowed down —
+the total work grew threefold with the number of threads. If, on the other hand, you fall
+asleep at once, you pay with a wake-up through the OS kernel, and there are several dozen
+barriers per frame. Only the middle way works: rare checks of the shared cell, separated by
+a growing local pause.
 
-**Ядра неравные.** У современных мобильных процессоров часть потоков садится
-на «экономичные» ядра. При равном делении частиц все ждут самого медленного,
-поэтому доли пересчитываются каждый кадр по фактической скорости потоков.
-На деление результат не влияет — расчёт каждой частицы от него не зависит.
+**The cores are unequal.** On modern mobile processors some threads land on the
+"efficiency" cores. With an equal split of the particles everyone waits for the slowest, so
+the shares are recomputed every frame from the actual speed of the threads.
+The split does not affect the result — the computation of each particle does not depend on
+it.
 
-### Сколько это даёт
+### How much this gives
 
-Честно: **меньше, чем хотелось бы, и очень зависит от машины.**
+Honestly: **less than one would like, and it depends very much on the machine.**
 
-В node на 16 тысяч частиц — ускорение 2–3.5× (лучшее на 4 потоках).
-В браузере на ноутбучном Core i7 с гибридными ядрами — на 9000 частиц
-41 → 49 шагов физики в секунду. Вычисления делятся почти идеально (каждый
-из 4 потоков тратит ~8 мс там, где один тратил 24), но остаток съедают
-барьеры: их за кадр несколько десятков, и на каждом кто-то кого-то ждёт.
-Больше 3–4 потоков делает только хуже.
+In node on 16 thousand particles the speed-up is 2–3.5× (best on 4 threads).
+In a browser on a laptop Core i7 with hybrid cores — on 9000 particles,
+41 → 49 physics steps per second. The computation splits almost perfectly (each of the 4
+threads spends ~8 ms where one spent 24), but the remainder is eaten by the barriers: there
+are several dozen per frame, and at each one somebody waits for somebody. More than 3–4
+threads only makes it worse.
 
-Зато однозначный выигрыш — в отзывчивости: на 9000 частиц было **18 fps,
-стало 60**, потому что физика больше не блокирует отрисовку и мышь.
-Число потоков вынесено в интерфейс: оптимум зависит от процессора.
+What is an unambiguous win, though, is the responsiveness: on 9000 particles it was
+**18 fps and became 60**, because the physics no longer blocks the drawing and the mouse.
+The number of threads is exposed in the interface: the optimum depends on the processor.
 
-Чтобы получить настоящее многократное ускорение, нужен другой раскрой
-задачи — деление по областям пространства с обменом кромками вместо
-десятков общих барьеров на кадр. Это уже отдельный решатель.
+To get a real many-fold speed-up a different cut of the problem is needed — a split by
+regions of space with an exchange of edges instead of dozens of shared barriers per frame.
+That is already a separate solver.
 
-## Регулятор нагрузки
+## The load governor
 
-Приложение само следит за бюджетом: при перегрузке приостанавливается кран.
-Уже налитую воду регулятор не трогает никогда — для этого есть кнопки слива.
-Размер частиц меняется переключателем качества (пересоздаёт сцену, стены
-сохраняются).
+The application watches its own budget: on overload the tap is paused. The governor never
+touches water that has already been poured — there are drain buttons for that.
+The particle size is changed with the quality switch (it recreates the scene, the walls are
+kept).

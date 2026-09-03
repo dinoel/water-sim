@@ -1,16 +1,16 @@
 /*
- * sdf.js — твёрдые тела (стены), которые рисует пользователь.
+ * sdf.js — the solid bodies (walls) the user draws.
  *
- * Стены хранятся как булева маска на регулярной сетке. Из маски строится
- * знаковое поле расстояний (SDF) алгоритмом 8SSEDT (Danielsson) — это почти
- * точное евклидово расстояние за два прохода, O(n).
+ * Walls are stored as a boolean mask on a regular grid. From the mask a signed
+ * distance field (SDF) is built with the 8SSEDT algorithm (Danielsson) — an almost
+ * exact euclidean distance in two passes, O(n).
  *
- * SDF нужен физике: расстояние до стенки даёт и глубину проникновения,
- * и нормаль (градиент SDF), и величину "недостающей" жидкости у границы
- * для граничного члена в уравнении плотности.
+ * The physics needs the SDF: the distance to a wall gives the penetration depth,
+ * the normal (the SDF gradient), and the amount of "missing" liquid at the boundary
+ * for the boundary term in the density equation.
  *
- * Единицы: сетка в ячейках, наружу вычисляется расстояние в МИРОВЫХ единицах
- * (метрах), положительное вне тела, отрицательное внутри.
+ * Units: the grid is in cells, and the distance computed outwards is in WORLD units
+ * (metres), positive outside a body and negative inside it.
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -21,33 +21,33 @@
   var INF = 1e9;
 
   /*
-   * Общая часть: чтение поля. Живёт отдельно, потому что рабочим потокам
-   * нужен только доступ к готовому полю расстояний, а маска и буферы
-   * построения — нет.
+   * The shared part: reading the field. It lives on its own because the worker
+   * threads only need access to the finished distance field, and not to the mask
+   * and the build buffers.
    */
   function Field() {}
 
   /*
-   * distBuffer — необязательный SharedArrayBuffer: тогда поле расстояний
-   * лежит в общей памяти и его видят рабочие потоки без копирования.
+   * distBuffer — an optional SharedArrayBuffer: then the distance field lives in
+   * shared memory and the worker threads see it without copying.
    */
   function Solid(nx, ny, cell, distBuffer) {
     this.nx = nx | 0;
     this.ny = ny | 0;
-    this.cell = cell;                 // размер ячейки в метрах
+    this.cell = cell;                 // cell size in metres
     this.invCell = 1 / cell;
     var n = this.nx * this.ny;
-    this.mask = new Uint8Array(n);    // 1 = твёрдое
+    this.mask = new Uint8Array(n);    // 1 = solid
     this.dist = distBuffer ? new Float32Array(distBuffer, 0, n)
-                           : new Float32Array(n);  // знаковое расстояние, метры
-    // рабочие буферы 8SSEDT (векторы до ближайшей точки, в ячейках)
+                           : new Float32Array(n);  // signed distance, metres
+    // 8SSEDT working buffers (vectors to the nearest point, in cells)
     this._ax = new Float32Array(n); this._ay = new Float32Array(n);
     this._bx = new Float32Array(n); this._by = new Float32Array(n);
     this.dirty = true;
     this.rebuild();
   }
 
-  /* Обрамление домена: слева/справа/снизу — стенки бака, сверху открыто. */
+  /* Framing the domain: left/right/bottom are the tank walls, the top is open. */
   Solid.prototype.addBorder = function (thick) {
     var nx = this.nx, ny = this.ny, m = this.mask, t = thick | 0;
     for (var y = 0; y < ny; y++) {
@@ -64,7 +64,7 @@
     this.dirty = true;
   };
 
-  /* Круглая кисть в мировых координатах. value: 1 — рисовать, 0 — стирать. */
+  /* A round brush in world coordinates. value: 1 — draw, 0 — erase. */
   Solid.prototype.paintCircle = function (wx, wy, r, value) {
     var cx = wx * this.invCell, cy = wy * this.invCell, cr = r * this.invCell;
     var x0 = Math.max(0, Math.floor(cx - cr)), x1 = Math.min(this.nx - 1, Math.ceil(cx + cr));
@@ -84,11 +84,11 @@
     return changed;
   };
 
-  /* Толстая линия (мазок кисти между двумя точками кадра). */
+  /* A thick line (a brush stroke between two frame points). */
   Solid.prototype.paintSegment = function (x0, y0, x1, y1, r, value) {
     var dx = x1 - x0, dy = y1 - y0;
     var len = Math.sqrt(dx * dx + dy * dy);
-    // шаг штампа заметно меньше радиуса, иначе мазок выходит «гусеницей»
+    // the stamp step is noticeably smaller than the radius, or the stroke comes out "caterpillar-like"
     var steps = Math.max(1, Math.ceil(len / Math.max(this.cell, r * 0.18)));
     var ch = false;
     for (var i = 0; i <= steps; i++) {
@@ -98,7 +98,7 @@
     return ch;
   };
 
-  /* Прямоугольник в мировых координатах. */
+  /* A rectangle in world coordinates. */
   Solid.prototype.paintRect = function (wx0, wy0, wx1, wy1, value) {
     var x0 = Math.max(0, Math.floor(Math.min(wx0, wx1) * this.invCell));
     var x1 = Math.min(this.nx - 1, Math.ceil(Math.max(wx0, wx1) * this.invCell));
@@ -148,13 +148,13 @@
       if (m[i]) { ax[i] = 0; ay[i] = 0; bx[i] = INF; by[i] = INF; }
       else { ax[i] = INF; ay[i] = INF; bx[i] = 0; by[i] = 0; }
     }
-    pass(ax, ay, this.nx, this.ny);   // расстояние до твёрдого
-    pass(bx, by, this.nx, this.ny);   // расстояние до пустоты
+    pass(ax, ay, this.nx, this.ny);   // distance to the solid
+    pass(bx, by, this.nx, this.ny);   // distance to the empty space
     var d = this.dist, cell = this.cell;
     for (i = 0; i < n; i++) {
       var da = Math.sqrt(ax[i] * ax[i] + ay[i] * ay[i]);
       var db = Math.sqrt(bx[i] * bx[i] + by[i] * by[i]);
-      // -0.5 ячейки: граница проходит по середине между центрами пикселей
+      // -0.5 of a cell: the boundary runs halfway between the pixel centres
       d[i] = (da - db - 0.5) * cell;
     }
     this.dirty = false;
@@ -162,7 +162,7 @@
 
   Solid.prototype.update = function () { if (this.dirty) this.rebuild(); };
 
-  /* Билинейная выборка SDF. Вне сетки — экстраполяция краевым значением. */
+  /* Bilinear sampling of the SDF. Outside the grid — extrapolation by the edge value. */
   Field.prototype.sample = function (wx, wy) {
     var fx = wx * this.invCell - 0.5, fy = wy * this.invCell - 0.5;
     var x0 = Math.floor(fx), y0 = Math.floor(fy);
@@ -179,8 +179,8 @@
   };
 
   /*
-   * Расстояние + нормаль (единичный градиент SDF, направлен ИЗ тела).
-   * out[0]=nx, out[1]=ny. Возвращает знаковое расстояние.
+   * Distance + normal (the unit SDF gradient, pointing OUT of the body).
+   * out[0]=nx, out[1]=ny. Returns the signed distance.
    */
   Field.prototype.probe = function (wx, wy, out) {
     var d = this.sample(wx, wy);
@@ -199,13 +199,13 @@
     return this.mask[y * this.nx + x];
   };
 
-  // Solid умеет всё, что умеет Field, плюс рисование и перестройку
+  // Solid can do everything Field can, plus drawing and rebuilding
   Solid.prototype.sample = Field.prototype.sample;
   Solid.prototype.probe = Field.prototype.probe;
 
   /*
-   * Только чтение готового поля из общей памяти — то, что нужно рабочему
-   * потоку. Ни маски, ни буферов построения он не заводит.
+   * Read-only access to the finished field in shared memory — what a worker
+   * thread needs. It allocates neither the mask nor the build buffers.
    */
   function SolidView(nx, ny, cell, distBuffer) {
     this.nx = nx | 0; this.ny = ny | 0;

@@ -1,5 +1,5 @@
 /*
- * Диагностика сифона. Труба должна быть предварительно заполнена:
+ * Siphon diagnostics. The pipe has to be primed beforehand:
  *   node test/siphon.js
  *   PRIME=0 node test/siphon.js
  *   TENSION=0.02 node test/siphon.js
@@ -14,18 +14,18 @@ var kick = +(process.env.KICK || 0);
 var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
 solid.addBorder(3);
 
-// Исходный верхний бак.
+// The source tank on top.
 solid.paintRect(0.40, 1.00, 2.70, 3.82, 1);
 solid.paintRect(0.65, 0.80, 2.45, 3.55, 0);
-// Нижний приёмник.
+// The receiver below.
 solid.paintRect(5.00, 3.00, 7.60, 4.45, 1);
 solid.paintRect(5.25, 2.80, 7.35, 4.20, 0);
 
-// Корпус перевёрнутой U-трубы поверх баков.
+// The body of the inverted U-pipe over the tanks.
 solid.paintRect(1.15, 0.35, 1.85, 2.90, 1);
 solid.paintRect(1.15, 0.35, 6.20, 1.00, 1);
 solid.paintRect(5.50, 0.35, 6.20, 3.75, 1);
-// Непрерывный канал, открытый снизу на обоих концах.
+// A continuous channel, open at the bottom on both ends.
 solid.paintRect(1.35, 0.55, 1.65, 2.96, 0);
 solid.paintRect(1.35, 0.55, 6.00, 0.80, 0);
 solid.paintRect(5.70, 0.55, 6.00, 3.82, 0);
@@ -53,7 +53,7 @@ function inTube(x, y) {
          (x > 5.70 && x < 6.00 && y > 0.55 && y < 3.82);
 }
 
-// Одна решётка для баков и трубы, чтобы в местах пересечения не было дублей.
+// One lattice for the tanks and the pipe, so that there are no duplicates where they cross.
 var dy = dp * Math.sqrt(3) / 2, row = 0;
 for (var y = 0.5 + dp * 0.5; y < 4.2; y += dy, row++) {
   var off = row % 2 ? dp * 0.5 : 0;

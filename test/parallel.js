@@ -1,11 +1,11 @@
 /*
- * Проверка многопоточного решателя без браузера: node test/parallel.js
+ * Checking the multi-threaded solver without a browser: node test/parallel.js
  *
- * Главное здесь — не скорость, а совпадение результата. Потоки делят частицы
- * по диапазонам индексов, и если хоть одна фаза пишет за пределы своего
- * диапазона или читает то, что сосед ещё не досчитал, результат разойдётся с
- * однопоточным. Поэтому сравниваем побитово: тот же порядок обхода соседей,
- * та же арифметика — расхождений быть не должно вообще.
+ * What matters here is not the speed but that the result matches. The threads split
+ * the particles by ranges of indices, and if even one phase writes outside its own
+ * range or reads something a neighbour has not finished computing, the result will
+ * diverge from the single-threaded one. So we compare bit for bit: the same order of
+ * walking the neighbours, the same arithmetic — there must be no divergence at all.
  */
 var os = require('os');
 var path = require('path');
@@ -22,7 +22,7 @@ function ok(name, cond, info) {
 }
 
 var W = 8, H = 4.5, CELL = 0.025, MAXP = 60000;
-var DP = +(process.env.DP || 0.045);       // DP=0.026 node test/parallel.js — плотнее
+var DP = +(process.env.DP || 0.045);       // DP=0.026 node test/parallel.js — denser
 var STEPS = +(process.env.STEPS || 120);
 var JS = path.join(__dirname, '..', 'js').replace(/\\/g, '/');
 
@@ -36,7 +36,7 @@ function makeSolid(distBuf) {
 
 function fill(f) { f.fillRect(0.2, 1.1, 3.2, 4.3, 0); }
 
-/* ---------- эталон: один поток ---------------------------------------- */
+/* ---------- the reference: a single thread ---------------------------- */
 function serial(steps) {
   var solid = makeSolid(null);
   var f = new WS.Fluid({ width: W, height: H, spacing: DP, maxParticles: MAXP, solid: solid });
@@ -46,9 +46,9 @@ function serial(steps) {
 }
 
 /*
- * Тот же расчёт, но фазами и полным поиском соседей — как в многопоточном
- * режиме, только в одном потоке. Отделяет «ошибку многопоточности» от
- * «другого алгоритма поиска соседей».
+ * The same computation, but in phases and with a full neighbour search — as in the
+ * multi-threaded mode, only in one thread. It separates a "multi-threading bug" from
+ * "a different neighbour search algorithm".
  */
 function phased(steps, nT) {
   var solid = makeSolid(null);
@@ -56,7 +56,7 @@ function phased(steps, nT) {
   fill(f);
   var ctrl = new Int32Array(PS.C_SIZE);
   for (var t = 0; t < steps; t++) {
-    for (var id = 0; id < nT; id++) PS.step(f, ctrl, id, 1, 1 / 60);   // nT=1: барьеров нет
+    for (var id = 0; id < nT; id++) PS.step(f, ctrl, id, 1, 1 / 60);   // nT=1: no barriers
   }
   return f;
 }
@@ -69,14 +69,14 @@ function phasedOne(steps) {
   return f;
 }
 
-/* ---------- многопоточный прогон -------------------------------------- */
+/* ---------- the multi-threaded run ------------------------------------ */
 /*
- * warmSerial — сколько шагов главный поток считает САМ, прежде чем к нему
- * подключатся рабочие. Это не выдумка: пул воркеров поднимается несколько
- * кадров, и всё это время приложение считает физику в одиночку. Именно на
- * этом переходе ловилась ошибка — сортировка меняла местами ссылки на
- * буферы, у главного потока они уезжали, у воркеров оставались исходными,
- * и результат ломался в зависимости от ЧЁТНОСТИ числа перестановок.
+ * warmSerial — how many steps the main thread computes ON ITS OWN before the workers
+ * join it. This is not made up: the worker pool takes several frames to come up, and
+ * all that time the application computes the physics alone. It was exactly on this
+ * transition that a bug was caught — sorting swapped the references to the buffers,
+ * for the main thread they moved while for the workers they stayed the original ones,
+ * and the result broke depending on the PARITY of the number of swaps.
  */
 function parallel(steps, nT, cb, warmSerial) {
   var cells = Math.ceil(W / CELL) * Math.ceil(H / CELL);
@@ -135,7 +135,7 @@ function parallel(steps, nT, cb, warmSerial) {
       bounds: boundsBuf, times: timesBuf,
       W: W, H: H, dp: DP, max: MAXP, id: id, nT: nT } });
     w.on('message', function (m) { if (m === 'ready' && ++ready === nT - 1) begin(); });
-    w.on('error', function (e) { console.log('  ОШИБКА В ВОРКЕРЕ: ' + e.message); process.exit(1); });
+    w.on('error', function (e) { console.log('  ERROR IN A WORKER: ' + e.message); process.exit(1); });
     workers.push(w);
   }
   if (nT === 1) setImmediate(begin);
@@ -143,8 +143,8 @@ function parallel(steps, nT, cb, warmSerial) {
   function begin() { t0 = process.hrtime.bigint(); stepsDone = 0; runStep(); }
   var stepsDone = 0;
 
-  /* Главный поток барьеров не касается: он делает свою долю работы как
-     поток 0 и на общем барьере просто ждёт остальных без Atomics.wait. */
+  /* The main thread does not touch the barriers: it does its share of the work as
+     thread 0 and at the shared barrier simply waits for the rest without Atomics.wait. */
   function runStep() {
     if (t >= steps) {
       var ms = Number(process.hrtime.bigint() - t0) / 1e6 / Math.max(1, stepsDone);
@@ -165,14 +165,14 @@ function parallel(steps, nT, cb, warmSerial) {
     Atomics.store(ctrl, PS.C_N, f.n);
     Atomics.store(ctrl, PS.C_CMD, Atomics.load(ctrl, PS.C_CMD) + 1);
     Atomics.notify(ctrl, PS.C_CMD);
-    // поток 0 — это мы
+    // thread 0 is us
     PS.step(f, ctrl, 0, nT, 1 / 60, bounds, ptimes);
     PS.barrier(ctrl, nT);
     setImmediate(runStep);
   }
 }
 
-/* ---------- сравнение -------------------------------------------------- */
+/* ---------- comparison ------------------------------------------------- */
 function diff(a, b) {
   if (a.n !== b.n) return { n: true };
   var maxP = 0, maxV = 0;
@@ -183,18 +183,18 @@ function diff(a, b) {
   return { p: maxP, v: maxV };
 }
 
-console.log('\n[многопоточный решатель]');
-console.log('  ядер в системе: ' + os.cpus().length);
+console.log('\n[multi-threaded solver]');
+console.log('  cores in the system: ' + os.cpus().length);
 
 var ref = phasedOne(STEPS);
-console.log('  эталон (фазы, один поток): ' + ref.n + ' частиц');
+console.log('  reference (phases, one thread): ' + ref.n + ' particles');
 
 var serialRef = serial(STEPS);
 var d0 = diff(serialRef, ref);
-ok('фазовый путь совпадает с обычным по числу частиц', serialRef.n === ref.n,
-   serialRef.n + ' против ' + ref.n);
-console.log('  (симметричный и полный поиск соседей суммируют в разном порядке,' +
-            ' расхождение ' + d0.p.toExponential(1) + ' м — это ожидаемо)');
+ok('the phased path matches the ordinary one in particle count', serialRef.n === ref.n,
+   serialRef.n + ' against ' + ref.n);
+console.log('  (the symmetric and the full neighbour search sum in a different order,' +
+            ' divergence ' + d0.p.toExponential(1) + ' m — this is expected)');
 
 var threads = [2, 4, 6, 8].filter(function (k) { return k <= os.cpus().length; });
 var results = [];
@@ -204,10 +204,10 @@ var results = [];
   parallel(STEPS, nT, function (f, ms, prof) {
     var d = diff(ref, f);
     results.push({ nT: nT, ms: ms, d: d, n: f.n, prof: prof });
-    ok(nT + ' потока(ов): результат совпадает с однопоточным побитово',
+    ok(nT + ' thread(s): the result matches the single-threaded one bit for bit',
        d.p === 0 && d.v === 0 && f.n === ref.n,
-       'частиц ' + f.n + '/' + ref.n + ', расхождение позиции ' +
-       (d.p === 0 ? '0' : d.p.toExponential(2)) + ' м');
+       'particles ' + f.n + '/' + ref.n + ', position divergence ' +
+       (d.p === 0 ? '0' : d.p.toExponential(2)) + ' m');
     next(k + 1);
   });
 })(0);
@@ -216,9 +216,9 @@ var _origFinish = finish;
 finish = function () { handoffChecks(_origFinish); };
 
 /*
- * Отдельно проверяем переход «сам считал -> подключились воркеры»: именно
- * там ломалось. Нечётное число разогревочных шагов — худший случай для
- * ошибки с перестановкой ссылок.
+ * Separately we check the transition "computed alone -> the workers joined": that is
+ * exactly where it used to break. An odd number of warm-up steps is the worst case for
+ * the bug with the swapped references.
  */
 function handoffChecks(done) {
   var cases = [1, 3, 7];
@@ -227,45 +227,46 @@ function handoffChecks(done) {
     var warm = cases[k];
     parallel(STEPS, 4, function (f) {
       var d = diff(ref, f);
-      ok('переход к воркерам после ' + warm + ' шагов в одиночку',
+      ok('handover to the workers after ' + warm + ' steps alone',
          d.p === 0 && d.v === 0 && f.n === ref.n,
-         'расхождение ' + (d.p === 0 ? '0' : d.p.toExponential(2)) + ' м');
+         'divergence ' + (d.p === 0 ? '0' : d.p.toExponential(2)) + ' m');
       next(k + 1);
     }, warm);
   })(0);
 }
 
 function finish() {
-  // скорость меряем отдельно, уже на прогретом коде
+  // the speed is measured separately, on already warmed-up code
   parallel(STEPS, 1, function (f1, ms1) {
-    console.log('\n  ускорение (' + STEPS + ' шагов, ' + ref.n + ' частиц):');
-    console.log('    1 поток : ' + ms1.toFixed(2) + ' мс/шаг');
+    console.log('\n  speed-up (' + STEPS + ' steps, ' + ref.n + ' particles):');
+    console.log('    1 thread : ' + ms1.toFixed(2) + ' ms/step');
     var best = 1;
     results.forEach(function (r) {
       var sp = ms1 / r.ms;
       if (sp > best) best = sp;
-      console.log('    ' + r.nT + ' потока: ' + r.ms.toFixed(2) + ' мс/шаг  ->  ускорение ' +
+      console.log('    ' + r.nT + ' threads: ' + r.ms.toFixed(2) + ' ms/step  ->  speed-up ' +
                   sp.toFixed(2) + 'x');
       if (r.prof && r.prof.length) {
-        // После балансировки время работы у потоков должно сойтись, а число
-        // частиц — разойтись: медленным ядрам достаётся меньше.
+        // After the balancing the working time of the threads should converge, while the
+        // number of particles should diverge: the slow cores get less.
         var w = r.prof.map(function (p) { return p.work; });
         var mn = Math.min.apply(null, w), mx = Math.max.apply(null, w);
-        console.log('        работа ' + mn.toFixed(1) + '..' + mx.toFixed(1) + ' мс' +
-                    ' (разброс ' + ((mx / Math.max(mn, 1e-6) - 1) * 100).toFixed(0) + '%)' +
-                    ', частиц по потокам: ' + r.prof.map(function (p) { return p.cnt; }).join('/'));
+        console.log('        work ' + mn.toFixed(1) + '..' + mx.toFixed(1) + ' ms' +
+                    ' (spread ' + ((mx / Math.max(mn, 1e-6) - 1) * 100).toFixed(0) + '%)' +
+                    ', particles per thread: ' + r.prof.map(function (p) { return p.cnt; }).join('/'));
       }
     });
     /*
-     * Порог намеренно низкий. Дело теста — корректность; абсолютная скорость
-     * на этой машине гуляет в полтора-два раза от фоновой загрузки, и жёсткий
-     * порог падал бы от шума, а не от регрессии. Сторожим только то, что
-     * распараллеливание вообще работает и не стало медленнее одного потока.
+     * The threshold is deliberately low. The business of the test is correctness; the
+     * absolute speed on this machine wanders by a factor of one and a half to two with
+     * the background load, and a strict threshold would fail from noise rather than from
+     * a regression. We only guard that the parallelism works at all and has not become
+     * slower than a single thread.
      */
-    ok('многопоточность не медленнее однопоточного', best > 1.15,
-       'лучшее ' + best.toFixed(2) + 'x (порог низкий: замер шумный)');
-    console.log('\n' + (fails ? fails + ' из ' + checks + ' ПРОВАЛЕНО'
-                              : 'все ' + checks + ' проверок пройдены'));
+    ok('multi-threading is not slower than single-threaded', best > 1.15,
+       'best ' + best.toFixed(2) + 'x (the threshold is low: the measurement is noisy)');
+    console.log('\n' + (fails ? fails + ' of ' + checks + ' FAILED'
+                              : 'all ' + checks + ' checks passed'));
     process.exit(fails ? 1 : 0);
   });
 }

@@ -1,6 +1,6 @@
 /*
- * Диагностика сообщающихся сосудов с длинной U-образной трубой.
- * Запуск: node test/ulevel.js
+ * Diagnostics of communicating vessels with a long U-shaped pipe.
+ * Run: node test/ulevel.js
  */
 var SDF = require('../js/sdf.js');
 var WS = require('../js/solver.js');
@@ -13,9 +13,9 @@ var equalStart = process.env.EQUAL === '1';
 var solid = new SDF.Solid(Math.ceil(W / cell), Math.ceil(H / cell), cell);
 solid.addBorder(3);
 
-// Два широких открытых резервуара, соединённых длинной узкой U-трубой.
-// Сначала монолит, затем вырезанная полость: так на стыках гарантированно
-// нет щелей, через которые жидкость могла бы уйти наружу.
+// Two wide open reservoirs connected by a long narrow U-pipe.
+// First a monolith, then the cavity cut out of it: that way the joints are
+// guaranteed to have no gaps through which the liquid could escape outside.
 solid.paintRect(0.78, 0.45, 7.22, 4.02, 1);
 solid.paintRect(1.00, 0.30, 2.40, 2.52, 0);
 solid.paintRect(1.38, 2.30, 1.82, 3.80, 0);
@@ -32,8 +32,8 @@ if (process.env.RELAX) f.relax = +process.env.RELAX;
 if (process.env.SOR) f.sor = +process.env.SOR;
 if (process.env.DAMP !== undefined) f.pipeDamping = +process.env.DAMP;
 
-// Одна глобальная гексагональная решётка без перекрывающихся fillRect.
-// Слева уровень на 30 см выше, труба изначально заполнена.
+// One global hexagonal lattice with no overlapping fillRect.
+// On the left the level is 30 cm higher, the pipe is filled from the start.
 var dy = dp * Math.sqrt(3) / 2, row = 0;
 for (var y = 0.5 + dp * 0.5; y < 3.78; y += dy, row++) {
   var off = row % 2 ? dp * 0.5 : 0;

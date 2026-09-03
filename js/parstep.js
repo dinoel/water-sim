@@ -1,26 +1,26 @@
 /*
- * parstep.js — параллельный шаг решателя.
+ * parstep.js — the parallel step of the solver.
  *
- * Никаких DOM и Worker API: файл одинаково грузится в браузерный воркер, в
- * worker_threads под node и в главный поток. Поэтому одна и та же логика
- * проверяется тестами без браузера.
+ * No DOM and no Worker API: the file loads the same way into a browser worker,
+ * into worker_threads under node and into the main thread. That is why the very
+ * same logic is covered by tests without a browser.
  *
- * Модель простая: все потоки равноправны и выполняют один и тот же код,
- * поделив частицы на непрерывные диапазоны индексов. Между фазами стоит
- * барьер. Это работает потому, что каждая фаза пишет ТОЛЬКО в ячейки своих
- * частиц, а читает чужие лишь те, что в этой фазе никто не меняет:
+ * The model is simple: all threads are equal and run the same code, having split
+ * the particles into contiguous ranges of indices. Between the phases stands a
+ * barrier. This works because every phase writes ONLY into the cells of its own
+ * particles, and of the others it reads only what nobody changes in that phase:
  *
- *   предсказание, столкновение с телом  -> пишет q своих
- *   сортировка                          -> одна на всех (поток 0), дёшево
- *   поиск соседей                       -> полный обход окрестности, а не
- *                                          симметричный: тот писал бы в
- *                                          списки чужих частиц
- *   плотность и лямбда                  -> пишет rho/lam/кэш своих
- *   поправка позиции                    -> читает чужие lam (уже готовы)
- *   применение поправки                 -> двигает q своих
+ *   prediction, collision with a body -> writes q of its own
+ *   sorting                           -> one for all (thread 0), cheap
+ *   neighbour search                  -> a full sweep of the neighbourhood, not a
+ *                                        symmetric one: that would write into the
+ *                                        lists of other threads particles
+ *   density and lambda                -> writes rho/lam/cache of its own
+ *   position correction               -> reads lam of others (already computed)
+ *   applying the correction           -> moves q of its own
  *
- * Главный поток барьеры не трогает вообще: Atomics.wait в нём запрещён.
- * Он лишь поднимает флаг «сделай шаг» и получает сообщение о готовности.
+ * The main thread does not touch the barriers at all: Atomics.wait is forbidden in it.
+ * It only raises the "take a step" flag and receives the ready message.
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -28,15 +28,15 @@
 }(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  /* --- раскладка управляющего блока (Int32Array) --- */
-  var C_GEN = 0;      // поколение барьера
-  var C_COUNT = 1;    // сколько потоков дошло до барьера
-  var C_CMD = 2;      // поколение команды от главного потока
-  var C_QUIT = 3;     // 1 — завершаться
-  var C_N = 4;        // сколько частиц в этом шаге
+  /* --- layout of the control block (Int32Array) --- */
+  var C_GEN = 0;      // barrier generation
+  var C_COUNT = 1;    // how many threads have reached the barrier
+  var C_CMD = 2;      // generation of the command from the main thread
+  var C_QUIT = 3;     // 1 — terminate
+  var C_N = 4;        // how many particles in this step
   var C_SIZE = 8;
 
-  /* --- параметры, которые главный поток передаёт рабочим каждый шаг --- */
+  /* --- the parameters the main thread passes to the workers every step --- */
   var PARAMS = [
     'gravityX', 'gravityY', 'iterations', 'substeps', 'relax', 'sor',
     'maxCorrection', 'tensionLimit', 'pipeTension', 'pipeFlow', 'pipeDrive', 'pipeDamping', 'sCorrK',
@@ -44,7 +44,7 @@
     'cohesion', 'curvature', 'adhesion', 'friction', 'foamRate',
     'maxSpeed', 'drag', 'buoyancy', 'ambientG', 'wetClimb'
   ];
-  var P_DT = PARAMS.length;          // шаг по времени кладём следом
+  var P_DT = PARAMS.length;          // the time step goes right after
   var P_SIZE = PARAMS.length + 4;
 
   function writeParams(arr, fluid, dt) {
@@ -57,26 +57,26 @@
   }
 
   /*
-   * Барьер. Сначала крутимся вхолостую: усыпить и разбудить поток стоит
-   * несколько микросекунд, а фазы здесь короткие, и чаще всего остальные
-   * подходят к барьеру почти одновременно. Если не дождались — засыпаем.
+   * The barrier. First we spin idle: putting a thread to sleep and waking it costs
+   * several microseconds, while the phases here are short, and most often the others
+   * come up to the barrier almost simultaneously. If we did not get there — we sleep.
    */
   /*
-   * Учёт простоя. Включается снаружи (PS.probe = {t:Float64Array, id, now})
-   * и нужен ровно для одного вопроса: потоки стоят на барьерах потому, что
-   * барьер дорог сам по себе, или потому, что кто-то из них медленнее?
+   * Idle accounting. Switched on from the outside (PS.probe = {t:Float64Array, id, now})
+   * and needed for exactly one question: do the threads stand at the barriers because
+   * a barrier is expensive in itself, or because one of them is slower?
    */
   /*
-   * Сколько раз заглянуть в общую ячейку перед тем, как заснуть. Важно не
-   * само число, а то, что между заглядываниями стоит РАСТУЩАЯ локальная
-   * пауза: обращений к общей памяти мало (значит её линия не гоняется между
-   * ядрами), а суммарное ожидание длинное — хватает, чтобы дождаться
-   * отставший поток и не платить за пробуждение через ядро ОС.
+   * How many times to peek into the shared cell before falling asleep. What matters is
+   * not the number itself but that between the peeks there is a GROWING local pause:
+   * there are few accesses to shared memory (so its line is not driven between the
+   * cores), while the total wait is long — enough to wait for a lagging thread and not
+   * pay for a wake-up through the OS kernel.
    */
   var SPIN = 400;
   var SPIN_CAP = 4096;
-  var sink = 0;                         // чтобы пауза не выбрасывалась оптимизатором
-  var waitAcc = new Float64Array(64);   // накопленное ожидание по потокам
+  var sink = 0;                         // so that the pause is not thrown out by the optimiser
+  var waitAcc = new Float64Array(64);   // accumulated waiting per thread
   var curId = 0, measuring = false;
 
   function barrier(ctrl, nT) {
@@ -99,18 +99,18 @@
       return;
     }
     /*
-     * Ожидание с расширяющейся паузой.
+     * Waiting with an expanding pause.
      *
-     * Здесь две беды, и они тянут в разные стороны. Если крутиться, читая
-     * общую ячейку вплотную, её линия кэша непрерывно гоняется между
-     * ядрами — и тормозят как раз те потоки, которые ещё считают (суммарная
-     * работа росла втрое от числа потоков). Если же сразу засыпать, то
-     * платишь пробуждением через ядро ОС, а барьеров за кадр несколько
-     * десятков — и медианное время шага становится вдвое хуже минимального.
+     * There are two troubles here, and they pull in opposite directions. If we spin
+     * reading the shared cell back to back, its cache line is driven between the cores
+     * without pause — and the very threads that are still computing slow down (the total
+     * work grew threefold with the number of threads). If, on the other hand, we fall
+     * asleep at once, we pay with a wake-up through the OS kernel, and there are several
+     * dozen barriers per frame — so the median step time becomes twice as bad as the minimum.
      *
-     * Поэтому проверяем часто в начале (обычный разброс прихода к барьеру
-     * невелик) и всё реже дальше, разделяя проверки локальной паузой,
-     * которая общую память не трогает. Не дождались — только тогда спать.
+     * So we check often at the beginning (the usual spread of arrival at the barrier is
+     * small) and ever more rarely afterwards, separating the checks with a local pause
+     * that does not touch shared memory. Only if that failed do we sleep.
      */
     var delay = 1;
     for (var spin = 0; spin < SPIN; spin++) {
@@ -121,7 +121,7 @@
     while (Atomics.load(ctrl, C_GEN) === gen) Atomics.wait(ctrl, C_GEN, gen);
   }
 
-  /* Диапазон частиц потока: непрерывный кусок, остаток размазан по первым. */
+  /* The particle range of a thread: a contiguous piece, the remainder spread over the first ones. */
   function lo(n, id, nT) { var q = (n / nT) | 0, r = n % nT; return id * q + (id < r ? id : r); }
 
   var now = (typeof performance !== 'undefined' && performance.now)
@@ -129,27 +129,27 @@
     : function () { return Date.now(); };
 
   /*
-   * Пересчёт границ диапазонов по фактической скорости потоков.
+   * Recomputing the range boundaries from the actual speed of the threads.
    *
-   * У современных мобильных процессоров ядра разные: часть потоков садится
-   * на «экономичные» ядра и считает вдвое медленнее. При равном делении
-   * частиц все остальные простаивают на каждом барьере, ожидая самый
-   * медленный поток, — а барьеров за кадр несколько десятков.
+   * On modern mobile processors the cores differ: some threads land on the "efficiency"
+   * cores and compute twice as slowly. With an equal split of the particles all the
+   * others idle at every barrier waiting for the slowest thread — and there are several
+   * dozen barriers per frame.
    *
-   * Поэтому каждый поток сообщает, сколько чистого времени (без ожидания)
-   * он потратил на свои частицы, и доля пересчитывается пропорционально
-   * скорости. Сглаживание нужно, чтобы границы не прыгали от случайного
-   * выброса. На результат симуляции деление не влияет: расчёт каждой
-   * частицы от него не зависит, поэтому числа остаются побитово теми же.
+   * So every thread reports how much pure time (without waiting) it spent on its own
+   * particles, and the share is recomputed proportionally to the speed. The smoothing is
+   * needed so that the boundaries do not jump from a random outlier. The split does not
+   * affect the result of the simulation: the computation of each particle does not depend
+   * on it, so the numbers stay bit-for-bit the same.
    */
   function rebalance(bounds, times, n, nT, share) {
     var i, sum = 0, ok = true;
     for (i = 0; i < nT; i++) {
       var cnt = bounds[i + 1] - bounds[i], t = times[i * 8];
       if (cnt < 8 || !(t > 0.02)) { ok = false; break; }
-      times[i * 8 + 1] = cnt / t;                 // частиц в миллисекунду
+      times[i * 8 + 1] = cnt / t;                 // particles per millisecond
     }
-    if (!ok) {                                     // мало данных — делим поровну
+    if (!ok) {                                     // too little data — split evenly
       for (i = 0; i <= nT; i++) bounds[i] = lo(n, i, nT);
       return;
     }
@@ -157,7 +157,7 @@
     var acc = 0;
     for (i = 0; i < nT; i++) {
       var want = times[i * 8 + 1] / sum;
-      share[i] += (want - share[i]) * 0.35;        // сглаживание
+      share[i] += (want - share[i]) * 0.35;        // smoothing
       acc += share[i];
     }
     var pos = 0;
@@ -165,7 +165,7 @@
     for (i = 0; i < nT - 1; i++) {
       pos += n * share[i] / acc;
       var b = Math.round(pos);
-      if (b < bounds[i] + 4) b = bounds[i] + 4;    // никого не оставляем без работы
+      if (b < bounds[i] + 4) b = bounds[i] + 4;    // we leave nobody without work
       if (b > n) b = n;
       bounds[i + 1] = b;
     }
@@ -174,18 +174,18 @@
   }
 
   /*
-   * Один полный шаг физики силами nT потоков. Вызывается в КАЖДОМ потоке
-   * с одинаковыми аргументами, кроме id.
+   * One full physics step by nT threads. Called in EVERY thread with the same
+   * arguments, except for id.
    */
   function step(f, ctrl, id, nT, dt, bounds, times) {
     var n = f.n;
     if (n === 0) {
       /*
-       * Замер надо обнулить, а не просто выйти. Иначе на пустой сцене
-       * остаётся последнее большое значение, регулятор считает, что физика
-       * перегружена, и держит кран закрытым — навсегда: воды нет, значит и
-       * время шага никогда не пересчитается. Слил воду — и кран больше не
-       * включается.
+       * The measurement has to be zeroed, not simply skipped. Otherwise on an empty
+       * scene the last large value stays, the governor decides the physics is
+       * overloaded and keeps the tap shut — forever: there is no water, so the step
+       * time will never be recomputed either. Drain the water — and the tap never
+       * switches on again.
        */
       if (times) { times[id * 8] = 0; times[id * 8 + 2] = 0; }
       return;
@@ -203,24 +203,24 @@
       if (f.solid) f.phaseCCD(i0, i1);
       barrier(ctrl, nT);
 
-      // сортировка переставляет ВСЕ частицы — делает один поток
+      // sorting rearranges ALL the particles — one thread does it
       if (id === 0) f.sortParticles();
       barrier(ctrl, nT);
 
       f.findNeighborsRange(i0, i1);
       f.phaseBoundaryFull(i0, i1, id);
-      // вспенивание считаем до проекции: она гасит скорости удара
+      // foaming is computed before the projection: it damps the impact velocities
       if (!foamDone) f.computeFoam(i0, i1, dt);
       barrier(ctrl, nT);
 
       /*
-       * Барьер нужен между любыми двумя фазами, где первая ЧИТАЕТ чужие
-       * данные, а вторая их ПИШЕТ. Здесь это:
-       *   плотность -> поправка   (поправка читает чужие lam)
-       *   поправка  -> применение (поправка читает чужие q, применение их пишет)
-       *   применение -> плотность (плотность читает чужие q)
-       * Последний барьер после финальной итерации не нужен: расчёт скоростей
-       * трогает только свои частицы.
+       * A barrier is needed between any two phases where the first one READS data of
+       * others and the second one WRITES it. Here these are:
+       *   density -> correction   (the correction reads lam of others)
+       *   correction -> applying  (the correction reads q of others, applying writes it)
+       *   applying -> density     (the density reads q of others)
+       * The last barrier after the final iteration is not needed: computing the velocities
+       * touches only the thread own particles.
        */
       for (var iter = 0; iter < iters; iter++) {
         f.phaseDensity(i0, i1, iter, id);
@@ -238,12 +238,12 @@
       foamDone = true;
     }
 
-    // здесь барьер нужен: силы читают позиции и скорости чужих частиц
+    // a barrier is needed here: the forces read positions and velocities of other particles
     barrier(ctrl, nT);
     f.phaseForces1(i0, i1);
     barrier(ctrl, nT);
     f.phaseForces2(i0, i1, dt);
-    barrier(ctrl, nT);            // силы читают чужие v, а применение их пишет
+    barrier(ctrl, nT);            // the forces read v of others, and applying writes it
     f.phaseForcesApply(i0, i1, dt);
     barrier(ctrl, nT);
     if (id === 0) f.projectPipeFlow(dt);
@@ -252,24 +252,23 @@
     if (times) {
       measuring = false;
       var total = now() - tStart;
-      times[id * 8] = total - waitAcc[id];   // чистая работа, без ожидания
-      times[id * 8 + 2] = total;             // полная длительность шага
+      times[id * 8] = total - waitAcc[id];   // pure work, without the waiting
+      times[id * 8 + 2] = total;             // the full duration of the step
       /*
-       * Именно это и есть честная длительность шага физики. По времени от
-       * команды до сообщения «готово» её мерить нельзя: сообщение ждёт,
-       * пока главный поток освободится от отрисовки, и добавляет к замеру
-       * чужое время.
+       * This right here is the honest duration of a physics step. It cannot be measured
+       * by the time from the command to the "done" message: the message waits until the
+       * main thread is free of drawing, and adds somebody else time to the measurement.
        */
     }
 
     if (id === 0) {
       var tot = 0;
-      for (var w = 0; w < nT; w++) tot += f.compAcc[w * 16];   // шаг = SLOT_STRIDE
+      for (var w = 0; w < nT; w++) tot += f.compAcc[w * 16];   // stride = SLOT_STRIDE
       f.stats.compression = tot / n;
     }
   }
 
-  /* Цикл рабочего потока: ждём команду, делаем шаг, сообщаем о готовности. */
+  /* The worker thread loop: wait for a command, take a step, report readiness. */
   function workerLoop(f, ctrl, params, id, nT, onDone, bounds, times) {
     var seen = 0;
     for (;;) {

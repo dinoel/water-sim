@@ -1,21 +1,21 @@
 /*
- * main.js — сцена, ввод и цикл.
+ * main.js — the scene, the input and the loop.
  *
- * Мир 8 x 4.5 м, холст 1280 x 720 (160 пикселей на метр), гравитация 9.81.
- * Масштаб выбран так, чтобы вода на экране падала с узнаваемой скоростью и
- * при этом шаг по времени 1/60 оставался в пределах CFL для ядра.
+ * A world of 8 x 4.5 m, a canvas of 1280 x 720 (160 pixels per metre), gravity 9.81.
+ * The scale is chosen so that water falls on screen at a recognisable speed while
+ * the time step of 1/60 stays within the CFL limit for the kernel.
  */
 (function () {
   'use strict';
 
-  var APP_VERSION = '8';        // сбивает кэш воркеров при правках
+  var APP_VERSION = '8';        // busts the worker cache on edits
   var CW = 1280, CH = 720;
   var WORLD_W = 8.0, WORLD_H = 4.5;
   var PX_PER_M = CW / WORLD_W;
   var CELL_PX = 4;
 
-  // Потолки взяты по измеренному бюджету (~2.5-4 мкс на частицу за кадр):
-  // это верхняя граница, ниже которой регулятор всё равно подстроится сам.
+  // The ceilings are taken from the measured budget (~2.5-4 us per particle per frame):
+  // this is an upper bound, below which the governor will adjust itself anyway.
   var QUALITY = {
     low:    { dpPx: 9.5, cap: 5000 },
     medium: { dpPx: 7.5, cap: 5000 },
@@ -30,10 +30,10 @@
     graphics: 'simple',
     paused: false,
     tool: 'wall',
-    material: 0,        // чем льём: 0 вода, 1 масло, 2 пиво, 3 ртуть
-    speed: 1.0,         // скорость времени: 1 = реальное время
-    brush: 26,          // пиксели
-    stirStrength: 0.5,  // насколько сильно вода липнет к курсору
+    material: 0,        // what we pour: 0 water, 1 oil, 2 beer, 3 mercury
+    speed: 1.0,         // time speed: 1 = real time
+    brush: 26,          // pixels
+    stirStrength: 0.5,  // how strongly the water clings to the cursor
     solid: null, fluid: null, diffuse: null, emitter: null, renderer: null,
     fallback: null,
     time: 0,
@@ -45,19 +45,19 @@
     render: {
       tankDepth: 2.4, absorb: 1.0, scatter: 1.0, refract: 22, height: 1.6,
       foam: 1.0, specular: 0.55, smooth: 1, stretch: 0.22, blur: 14,
-      // порог ореола замерен: при 1.0 ярче него в кадре не оказывалось
-      // ничего, и свечение просто не включалось
+      // the bloom threshold is measured: at 1.0 nothing in the frame turned out
+      // to be brighter than it, and the glow simply never switched on
       ripple: 0.30, exposure: 1.25, bloom: 1.1, bloomThresh: 0.28, vignette: 0.70,
-      // яркость панели подобрана замером: при 0.95 она садится на экране
-      // около 0.8 — светло, но с запасом до белого, чтобы воде осталось
-      // место показать свой цвет на просвет
+      // the panel brightness is picked by measurement: at 0.95 it settles on screen
+      // around 0.8 — bright, but with room to spare before white, so that the water
+      // is left some space to show its colour against the light
       foamLight: 0.42, backLight: 0.95, fill: 3.2,
       diffuseScale: 2.8, time: 0
     }
   };
 
   /* ------------------------------------------------------------------ */
-  /* Построение мира                                                     */
+  /* Building the world                                                  */
 
   function build(keepWalls) {
     var q = QUALITY[app.quality];
@@ -67,8 +67,8 @@
 
     if (app.pool) { app.pool.dispose(); app.pool = null; }
 
-    // В многопоточном режиме и поле стен, и все массивы решателя должны
-    // лежать в общей памяти — иначе рабочие потоки их не увидят.
+    // In multi-threaded mode both the wall field and all the solver arrays have to
+    // lie in shared memory — otherwise the worker threads will not see them.
     var par = Parallel.available();
     var oldMask = keepWalls && app.solid ? app.solid.mask.slice() : null;
     var distBuf = par ? new SharedArrayBuffer(nx * ny * 4) : null;
@@ -108,7 +108,7 @@
       });
       if (!app.renderer.ok) {
         app.fallback = makeFallback();
-        note('Красивый рендер недоступен: ' + app.renderer.reason + ' — простой режим');
+        note('The pretty render is unavailable: ' + app.renderer.reason + ' — simple mode');
       }
     }
     if (app.renderer.ok) {
@@ -129,17 +129,17 @@
     };
   }
 
-  /* Поднять пул рабочих потоков. Если общей памяти нет — работаем в один. */
+  /* Bring up the pool of worker threads. If there is no shared memory — we run on one. */
   function startPool(fluid, solid) {
     app.threads = 1;
     var why = Parallel.reason();
     if (why) { app.parReason = why; return; }
     /*
-     * Три потока — не «сколько ядер», а измеренный оптимум. Дальше упирается
-     * не в вычисления (их потоки делят почти идеально), а в барьеры: их за
-     * кадр несколько десятков, и на каждом кто-то кого-то ждёт. Чем больше
-     * потоков, тем чаще кто-то опаздывает. Значение вынесено в интерфейс —
-     * на другой машине оптимум может быть иным.
+     * Three threads is not "how many cores" but a measured optimum. Beyond that the
+     * limit is not the computation (the threads split it almost perfectly) but the
+     * barriers: there are several dozen per frame, and at each one somebody waits for
+     * somebody. The more threads, the more often someone is late. The value is exposed
+     * in the interface — on another machine the optimum may be different.
      */
     var want = app.threadsWanted || 3;
     try {
@@ -155,20 +155,20 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Сцены                                                               */
+  /* Scenes                                                              */
 
   var scenes = {
     empty: function () {},
 
-    // Чаша: нижняя половина эллипса. y растёт вниз, поэтому дно —
-    // в середине пролёта, а края поднимаются вверх.
+    // The bowl: the lower half of an ellipse. y grows downwards, so the bottom is
+    // in the middle of the span, and the edges rise upwards.
     bowl: function (s) {
       var cx = WORLD_W * 0.5, top = 2.05, rx = 2.5, ry = 1.85;
       for (var t = -1; t <= 1; t += 0.003)
         s.paintCircle(cx + t * rx, top + Math.sqrt(Math.max(0, 1 - t * t)) * ry, 0.1, 1);
     },
 
-    // Каскад: два уступа со стенкой-бортиком, вода переливается вниз
+    // The cascade: two ledges with a rim wall, the water spills downwards
     waterfall: function (s) {
       s.paintRect(0.0, 1.70, 3.30, 1.86, 1);
       s.paintRect(3.14, 1.70, 3.30, 2.30, 1);
@@ -177,7 +177,7 @@
       s.paintRect(0.0, 3.90, 8.00, 4.06, 1);
     },
 
-    // Воронка: сходящиеся стенки с узким горлом и приёмным поддоном
+    // The funnel: converging walls with a narrow throat and a receiving tray
     funnel: function (s) {
       var cx = WORLD_W * 0.5;
       for (var t = 0; t <= 1; t += 0.003) {
@@ -189,7 +189,7 @@
       s.paintRect(0, 4.00, 8.00, 4.14, 1);
     },
 
-    // Ступени: вода стекает зигзагом
+    // The steps: the water runs down in a zigzag
     steps: function (s) {
       for (var i = 0; i < 5; i++) {
         var y = 1.15 + i * 0.60;
@@ -200,14 +200,14 @@
       }
     },
 
-    // Плотина: перегородка, слева налита вода
+    // The dam: a partition, with water poured on the left
     dam: function (s) {
       s.paintRect(3.05, 0.9, 3.25, 4.2, 1);
     },
 
-    // Готовый сифон: верхний бак, нижний приёмник и узкая U-трубка.
-    // Жидкость добавляется отдельно после перестроения SDF, чтобы трубка
-    // загружалась уже затравленной и сразу начинала перекачивать воду.
+    // A ready-made siphon: an upper tank, a lower receiver and a narrow U-tube.
+    // The liquid is added separately after the SDF is rebuilt, so that the tube
+    // loads already primed and starts pumping the water right away.
     siphon: function (s) {
       s.paintRect(0.40, 1.00, 2.70, 3.82, 1);
       s.paintRect(0.65, 0.80, 2.45, 3.55, 0);
@@ -257,7 +257,7 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Ввод                                                                */
+  /* Input                                                               */
 
   var mouse = { x: 0, y: 0, px: 0, py: 0, down: false, button: 0, inside: false, moved: false };
 
@@ -322,9 +322,9 @@
     var tool = app.tool;
     if (mouse.button === 2 && (tool === 'wall' || tool === 'water')) tool = 'erase';
 
-    // Стены, ластик и наливание должны отзываться сразу даже в замедлении.
-    // Толчок задаёт скорость в м/с, поэтому применяется только на такте
-    // модельного времени — иначе пришлось бы делить движение мыши на ноль.
+    // Walls, the eraser and pouring have to respond at once even in slow motion.
+    // A push sets a velocity in m/s, so it is applied only on a tick of model
+    // time — otherwise we would have to divide the mouse movement by zero.
     if (!(dt > 0) && tool === 'push') {
       mouse.px = mouse.x; mouse.py = mouse.y;
       return;
@@ -336,7 +336,7 @@
     } else if (tool === 'water') {
       pourWater(mouse.x, mouse.y, br);
     } else if (tool === 'push') {
-      // скорость курсора в м/с — её и «прилипает» вода вокруг
+      // the cursor speed in m/s — this is what the water around it clings to
       var cvx = (mouse.x - mouse.px) / dt, cvy = (mouse.y - mouse.py) / dt;
       var sp = Math.sqrt(cvx * cvx + cvy * cvy);
       var lim = f.maxSpeed * 0.8;
@@ -347,12 +347,12 @@
   }
 
   /*
-   * Наливаем на ОДНОЙ глобальной гексагональной решётке. Раньше каждая
-   * позиция мыши строила свою решётку от центра кисти. При 0.05x между двумя
-   * шагами физики успевало пройти много таких мазков, их узлы сдвигались друг
-   * относительно друга и набивали каплю плотнее равновесия. Следующая
-   * проекция плотности раздвигала её взрывом. Глобальные узлы совпадают у
-   * всех мазков, поэтому повторный кадр может добавить только пустые места.
+   * We pour on ONE global hexagonal lattice. Previously every mouse position built
+   * its own lattice from the centre of the brush. At 0.05x many such strokes managed
+   * to pass between two physics steps, their nodes shifted relative to one another
+   * and packed the blob denser than equilibrium. The next density projection pushed
+   * it apart with an explosion. The global nodes coincide for all the strokes, so a
+   * repeated frame can only add empty places.
    */
   function pourWater(cx, cy, r, mat) {
     var f = app.fluid, dp = f.dp, dy = dp * Math.sqrt(3) / 2;
@@ -378,10 +378,10 @@
   }
 
   /*
-   * Затравка сифона. По гексагональной решётке обходим связную часть узкого
-   * канала, в которой точка действительно находится между двумя стенками,
-   * и заполняем её выбранной жидкостью. Широкие открытые баки в обход не
-   * попадают, поэтому один клик не заливает всю сцену.
+   * Priming the siphon. Along the hexagonal lattice we walk the connected part of the
+   * narrow channel in which the point really lies between two walls, and fill it with
+   * the selected liquid. The wide open tanks do not fall into the walk, so a single
+   * click does not flood the whole scene.
    */
   function primeSiphon(cx, cy) {
     var f = app.fluid, s = app.solid, dp = f.dp;
@@ -403,7 +403,7 @@
       return false;
     }
 
-    // Ближайший узкий узел, но только в пределах небольшого радиуса клика.
+    // The nearest narrow node, but only within a small radius of the click.
     var row0 = Math.round(cy / dy - 0.5), col0 = Math.round(cx / dp - 0.5 - (row0 & 1) * 0.5);
     var start = -1, best = f.h * f.h * 6.25;
     for (var rr = Math.max(0, row0 - 4); rr <= Math.min(ny - 1, row0 + 4); rr++) {
@@ -414,7 +414,7 @@
       }
     }
     if (start < 0) {
-      note('Нажмите внутри узкой трубки сифона');
+      note('Click inside the narrow tube of the siphon');
       return;
     }
 
@@ -445,23 +445,23 @@
     }
     if (added) {
       app.diffuse.clear();
-      note('Сифон затравлен: добавлено ' + added + ' частиц');
-    } else note('Эта трубка уже заполнена');
+      note('The siphon is primed: ' + added + ' particles added');
+    } else note('This tube is already full');
   }
 
   /* ------------------------------------------------------------------ */
-  /* Цикл                                                                */
+  /* The loop                                                            */
 
   var DT = 1 / 60;
-  var MAX_STEPS = 4;            // потолок шагов физики на кадр
+  var MAX_STEPS = 4;            // the ceiling of physics steps per frame
   var acc = 0, last = performance.now();
   var inFlightDt = 0;
   var stepsThisFrame = 0;
   var physEma = 8, renderEma = 4, fpsEma = 60, overFrames = 0;
 
   /*
-   * Всё, что трогает массивы решателя, делается только когда физика стоит:
-   * в многопоточном режиме рабочие потоки правят те же самые массивы.
+   * Everything that touches the solver arrays is done only while the physics is idle:
+   * in multi-threaded mode the worker threads edit those very same arrays.
    */
   function idleWindow(dt) {
     if (wallDirty) {
@@ -486,7 +486,7 @@
     }
   }
 
-  /* Снимок для отрисовки: пока рисуется кадр, физика уже считает следующий. */
+  /* A snapshot for drawing: while a frame is drawn, the physics already computes the next. */
   function snapshot() {
     var f = app.fluid, s = app.snap, n = f.n;
     s.px.set(f.px.subarray(0, n)); s.py.set(f.py.subarray(0, n));
@@ -498,10 +498,10 @@
   }
 
   /*
-   * При замедлении физика по-прежнему решается устойчивыми шагами 1/60,
-   * но между ними изображение не должно замирать. Экстраполируем только
-   * представление для рендера на ещё не прожитый остаток шага. Сам решатель
-   * и его массивы не трогаем: следующий точный шаг мягко подхватывает кадр.
+   * In slow motion the physics is still solved in stable steps of 1/60, but the image
+   * must not freeze between them. We extrapolate only the representation for the render
+   * onto the not yet lived remainder of the step. The solver itself and its arrays are
+   * left alone: the next exact step picks the frame up smoothly.
    */
   function timeView(base, lead) {
     var v = app.timeView, n = base.n, half = 0.5 * lead * lead;
@@ -531,14 +531,14 @@
   }
 
   /*
-   * Длительность шага берём из замера внутри рабочего потока, а не по
-   * времени до сообщения «готово»: сообщение ждёт, пока главный поток
-   * освободится от отрисовки, и приписало бы физике чужое время.
+   * The duration of a step is taken from the measurement inside the worker thread, and
+   * not from the time until the "done" message: the message waits until the main thread
+   * is free of drawing, and would credit the physics with somebody else time.
    *
-   * Здесь же, не дожидаясь следующего кадра, запускаем очередной шаг, если
-   * накопленного времени хватает. Без этого ускорение выше единицы в
-   * многопоточном режиме не работало бы вовсе: главный поток отдаёт команду
-   * раз в кадр, то есть не быстрее 60 шагов в секунду.
+   * Here too, without waiting for the next frame, we launch the next step if the
+   * accumulated time is enough. Without this, speeding up past 1x would not work at all
+   * in multi-threaded mode: the main thread hands out a command once per frame, that is
+   * no faster than 60 steps per second.
    */
   function onPhysicsDone() {
     app.time += inFlightDt;
@@ -552,7 +552,7 @@
     } else snapshot();
   }
 
-  /* Запустить один шаг физики в пуле. Окно простоя вызывает вызывающий. */
+  /* Start one physics step in the pool. The caller invokes the idle window. */
   function startStep() {
     var pool = app.pool;
     if (!pool || !pool.ready || pool.busy) return false;
@@ -573,30 +573,30 @@
     last = now;
     fpsEma += (1 / Math.max(real, 1e-4) - fpsEma) * 0.06;
 
-    // Ползунок масштабирует именно течение модельного времени. Физический
-    // шаг остаётся 1/60 ради устойчивости, а плавность замедления даёт
-    // промежуточное представление timeView перед отрисовкой.
+    // The slider scales exactly the flow of model time. The physics step stays at
+    // 1/60 for stability, and the smoothness of the slow motion comes from the
+    // intermediate representation timeView before drawing.
     var simDt = app.paused ? 0 : real * app.speed;
     stepsThisFrame = 0;
     app.steps = 0;
 
     var pool = app.pool;
     if (pool && pool.ready) {
-      // --- многопоточно: главный поток только раздаёт работу и рисует ---
+      // --- multi-threaded: the main thread only hands out work and draws ---
       acc += simDt;
-      if (acc > DT * MAX_STEPS) acc = DT * MAX_STEPS;   // не копим долг
+      if (acc > DT * MAX_STEPS) acc = DT * MAX_STEPS;   // we do not pile up debt
       if (!pool.busy) {
         if (acc >= DT) { idleWindow(DT); startStep(); }
         else { idleWindow(0); snapshot(); }
       }
       app.view = app.snap;
     } else {
-      // --- один поток: считаем прямо здесь ---
+      // --- single thread: we compute right here ---
       var t0 = performance.now();
       if (!app.paused) {
         acc += simDt;
-        // потолок шагов: иначе после переключения вкладки один длинный кадр
-        // вызывает лавину шагов, которая делает следующий кадр ещё длиннее
+        // the ceiling on steps: otherwise after switching tabs one long frame
+        // causes an avalanche of steps, which makes the next frame longer still
         while (acc >= DT && stepsThisFrame < MAX_STEPS) {
           idleWindow(DT);
           app.fluid.step(DT);
@@ -608,25 +608,25 @@
       }
       if (stepsThisFrame === 0) idleWindow(0);
       /*
-       * Делим на число шагов: physEma всюду означает время ОДНОГО шага. Без
-       * этого при ускоренной симуляции регулятор видел бы втрое большее
-       * число, считал физику перегруженной и закрывал кран — хотя нагрузка
-       * на шаг не изменилась.
+       * We divide by the number of steps: physEma everywhere means the time of ONE
+       * step. Without this, in a sped-up simulation the governor would see a number
+       * three times larger, consider the physics overloaded and shut the tap — even
+       * though the load per step has not changed.
        */
       if (stepsThisFrame > 0)
         physEma += ((performance.now() - t0) / stepsThisFrame - physEma) * 0.1;
       app.view = app.fluid;
     }
 
-    // Регулятор нагрузки: он только перекрывает кран и кисть, но НИКОГДА
-    // не удаляет уже налитую воду. Раньше он срезал частицы с начала
-    // массива — а там после сортировки по ячейкам лежит верхний левый угол,
-    // и в бассейне выгрызались полости. Вода, которую налил человек,
-    // исчезать сама не должна: для этого есть кнопка слива.
-    // Накопитель с гистерезисом: ~20 перегруженных кадров подряд, чтобы
-    // перекрыть кран, и столько же спокойных, чтобы открыть обратно.
-    // Рост и спад симметричны — иначе кран остаётся закрытым надолго после
-    // того, как нагрузка давно упала.
+    // The load governor: it only shuts off the tap and the brush, but it NEVER
+    // removes water that has already been poured. It used to cut particles from the
+    // start of the array — and after the sort by cells the top left corner lies there,
+    // so cavities were gnawed out of the pool. Water that a person poured must not
+    // disappear on its own: there is a drain button for that.
+    // An accumulator with hysteresis: about 20 overloaded frames in a row to shut
+    // the tap, and as many calm ones to open it back.
+    // The rise and the fall are symmetric — otherwise the tap stays shut for a long
+    // while after the load has long since dropped.
     if (physEma > 13) overFrames = Math.min(80, overFrames + 2);
     else if (physEma < 9.5) overFrames = Math.max(0, overFrames - 2);
     app.throttled = overFrames > 40;
@@ -639,8 +639,8 @@
     var diffuse = app.diffuse;
     if (renderLead > 0) {
       view = timeView(view, renderLead);
-      // В многопоточном шаге diffuse уже продвинут на inFlightDt перед
-      // запуском воркеров. Предсказываем только оставшийся хвост времени.
+      // In a multi-threaded step diffuse has already been advanced by inFlightDt before
+      // the workers were launched. We predict only the remaining tail of time.
       var diffuseLead = (pool && pool.ready && pool.busy)
         ? Math.max(0, renderLead - inFlightDt) : renderLead;
       diffuse = timeDiffuse(diffuse, diffuseLead);
@@ -659,7 +659,7 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Курсор инструмента поверх холста (отдельный слой, не трогает WebGL)  */
+  /* The tool cursor over the canvas (a separate layer, does not touch WebGL) */
 
   var cur = document.getElementById('cursor');
   var curCtx = cur.getContext('2d');
@@ -690,7 +690,7 @@
       curCtx.setLineDash([5, 4]);
       curCtx.beginPath(); curCtx.arc(x, y, r, 0, 6.284); curCtx.stroke();
     }
-    // положение крана всегда видно
+    // the position of the tap is always visible
     var e = app.emitter;
     if (e.on) {
       curCtx.setLineDash([]);
@@ -704,11 +704,11 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Запасной рендер, если нет WebGL2                                    */
+  /* The fallback render, if there is no WebGL2                          */
 
   function makeFallback() {
-    // Если холст уже занят gl-контекстом (рендер поднялся, но упал позже),
-    // 2D-контекста не будет. Молча ничего не рисуем, а не сыплем ошибками.
+    // If the canvas is already taken by a gl context (the render came up but fell
+    // later), there will be no 2D context. We silently draw nothing instead of erroring.
     var ctx = canvas.getContext('2d');
     if (!ctx) return function () {};
     return function (f, d) {
@@ -743,14 +743,14 @@
   function $(id) { return document.getElementById(id); }
 
   var MAT_DESC = [
-    'Прозрачная, красный гаснет в 20 раз быстрее синего — отсюда бирюза.',
-    'Легче воды и в 80 раз гуще: всплывает, течёт лениво, почти не брызгает. ' +
-    'Жёлто-зелёное, потому что синий гасит нацело.',
-    'Почти вода по плотности, поэтому с ней смешивается. Пена держится ' +
-    'секундами: её стабилизирует белок.',
-    'В 13.6 раза тяжелее воды — проваливается сквозь неё сразу. Натяжение ' +
-    'в 6.7 раза выше, стенки не смачивает: собирается в шарики. Не прозрачна ' +
-    'вовсе — это зеркало.'
+    'Transparent, red dies out 20 times faster than blue — hence the turquoise.',
+    'Lighter than water and 80 times thicker: it floats up, flows lazily, hardly splashes. ' +
+    'Yellow-green, because it kills the blue outright.',
+    'Almost water in density, so it mixes with it. The foam holds for ' +
+    'seconds: protein stabilises it.',
+    '13.6 times heavier than water — it drops straight through it. The tension is ' +
+    '6.7 times higher, it does not wet the walls: it gathers into beads. Not transparent ' +
+    'at all — it is a mirror.'
   ];
 
   function setTool(t) {
@@ -760,7 +760,7 @@
       b[i].classList.toggle('on', b[i].dataset.tool === t);
   }
 
-  /* Выбор жидкости — общий для крана и кисти «Налить». */
+  /* Choosing the liquid — shared by the tap and the Pour brush. */
   function setMaterial(m) {
     app.material = m;
     app.emitter.mat = m;
@@ -781,7 +781,7 @@
 
   var sliders = [
     ['sGrav', 'gravityY', 'fluid', 1],
-    // 'mat' — свойство выбранной жидкости, а не всей симуляции
+    // 'mat' — a property of the selected liquid, not of the whole simulation
     ['sVisc', 'visc', 'mat', 1],
     ['sTens', 'coh', 'mat', 1],
     ['sVort', 'vorticity', 'fluid', 1],
@@ -853,9 +853,9 @@
     $('sBrush').value = app.brush;
     $('sBrushv').textContent = app.brush | 0;
     var M = WaterSolver.MATERIALS[app.material];
-    $('matNote').textContent = M.density + ' кг/м³';
+    $('matNote').textContent = M.density + ' kg/m³';
     $('matDesc').textContent = MAT_DESC[app.material];
-    $('btnPause').textContent = app.paused ? '► Пуск' : '❚❚ Пауза';
+    $('btnPause').textContent = app.paused ? '► Play' : '❚❚ Pause';
     $('btnTap').classList.toggle('on', app.emitter.on);
     $('quality').value = app.quality;
     $('graphics').value = app.graphics;
@@ -864,22 +864,22 @@
     th.value = String(app.threadsWanted || 3);
     th.disabled = !!app.parReason;
     $('threadsNote').textContent = app.parReason
-      ? 'один поток: ' + app.parReason
-      : app.threads + ' активно';
+      ? 'one thread: ' + app.parReason
+      : app.threads + ' active';
   }
 
   function updateStats() {
-    // physMs — это цена ОДНОГО шага в обоих режимах; сколько их было за
-    // кадр, показываем отдельно множителем.
-    var s = app.fluid.n + ' частиц · ' + app.diffuse.n + ' брызг · ' +
-      app.fps.toFixed(0) + ' fps · шаг ' + app.physMs.toFixed(1) + ' мс' +
+    // physMs is the price of ONE step in both modes; how many there were per
+    // frame is shown separately as a multiplier.
+    var s = app.fluid.n + ' particles · ' + app.diffuse.n + ' spray · ' +
+      app.fps.toFixed(0) + ' fps · step ' + app.physMs.toFixed(1) + ' ms' +
       (app.steps > 1 ? ' ×' + app.steps : '') +
-      ' · рендер ' + app.renderMs.toFixed(1) + ' мс' +
-      ' · ' + (app.threads > 1 ? app.threads + ' потока' : '1 поток') +
-      (app.graphics === 'simple' ? ' · просто' : ' · красиво');
-    if (app.speed !== 1) s += ' · скорость ×' + app.speed.toFixed(2);
-    if (app.throttled) s += ' · кран приостановлен (нагрузка)';
-    else if (app.fluid.n >= app.maxLive) s += ' · предел ' + app.maxLive;
+      ' · render ' + app.renderMs.toFixed(1) + ' ms' +
+      ' · ' + (app.threads > 1 ? app.threads + ' threads' : '1 thread') +
+      (app.graphics === 'simple' ? ' · simple' : ' · pretty');
+    if (app.speed !== 1) s += ' · speed ×' + app.speed.toFixed(2);
+    if (app.throttled) s += ' · the tap is paused (load)';
+    else if (app.fluid.n >= app.maxLive) s += ' · limit ' + app.maxLive;
     $('stats').textContent = s;
   }
 
@@ -903,7 +903,7 @@
     $('btnTap').addEventListener('click', function () { app.emitter.on = !app.emitter.on; syncUI(); });
     $('btnDrain').addEventListener('click', function () {
       var f = app.fluid, keep = Math.floor(f.n * 0.5);
-      // сливаем снизу: убираем самые глубокие
+      // we drain from below: we remove the deepest ones
       var idx = [];
       for (var i = 0; i < f.n; i++) idx.push(i);
       idx.sort(function (a, b) { return f.py[b] - f.py[a]; });
@@ -938,5 +938,5 @@
   syncUI();
   requestAnimationFrame(frame);
 
-  window.app = app;   // для отладки из консоли
+  window.app = app;   // for debugging from the console
 })();
