@@ -39,6 +39,13 @@
   var MAX_SLOTS = 32;      // the ceiling on the number of worker threads
   var SLOT_STRIDE = 16;    // 16 * 4 bytes = a cache line per thread
   var SQRT3_2 = Math.sqrt(3) / 2;
+  /*
+   * Heat. A particle is 4.7 cm across, and whether oil ignites is decided in the top
+   * millimetre of it, so every particle carries the temperature of its body and a short
+   * profile under its free surface: SKIN_N nodes, finest at the top (fire.js).
+   */
+  var SKIN_N = 4;
+  var T_AMBIENT = 293.15;     // K
 
   /* ------------------------------------------------------------------ */
   /* The boundary table: what fraction of the kernel is cut off by a half-plane standing
@@ -128,6 +135,20 @@
    * Mercury is 13.6 times heavier than water and yet more fluid than it: its kinematic
    * viscosity is 1.1e-7 against 1.0e-6 for water. Oil is the opposite — 8.7e-5, almost a
    * hundred times thicker than water.
+   *
+   * The thermal block, for fire.js: conductivity k (W/m·K), heat capacity c (J/kg·K),
+   * Tb the temperature at which the surface stops heating and only boils off, Lv the heat
+   * that takes per kg, hv = ΔH_vap·M/R (K) for the vapour pressure below Tb, M the molar
+   * mass (kg/mol) and emis the emissivity of the surface.
+   *
+   * Olive oil does not boil: from about 400 °C it decomposes, and its vapour is the
+   * products. So Tb = 673 K stands for that, and Lv = 0.30 MJ/kg — the same heat hv
+   * stands for — is what it takes to turn it into vapour. A burning pool pays that, and
+   * also the 0.75 MJ/kg it takes to warm the oil from the room to Tb, which the profile
+   * under the surface accounts for by itself; ~1 MJ/kg in all, which under the 30-40
+   * kW/m² a large flame gives back is the ~35 g/m²·s measured for edible and heavy oils.
+   * hv is chosen so that the vapour above the surface reaches the lower flammability
+   * limit of heavy hydrocarbons (~45 g/m³) at 315 °C — the flash point of olive oil.
    */
   var MATERIALS = [
     {
@@ -137,7 +158,8 @@
       // 1/m, the real absorption coefficients of water
       absorb: [0.45, 0.075, 0.025], scatter: [0.030, 0.055, 0.085],
       ior: 1.333, metal: 0, rough: 0.0,
-      foamColor: [0.93, 0.96, 0.99]
+      foamColor: [0.93, 0.96, 0.99],
+      thermal: { k: 0.60, c: 4186, Tb: 373.15, Lv: 2.257e6, hv: 4890, M: 0.018, emis: 0.96 }
     },
     {
       key: 'oil', name: 'Oil', density: 915,
@@ -146,7 +168,9 @@
       // olive: yellow-green, it kills the blue almost outright
       absorb: [0.30, 0.16, 2.40], scatter: [0.10, 0.09, 0.025],
       ior: 1.47, metal: 0, rough: 0.0,
-      foamColor: [0.90, 0.86, 0.62]
+      foamColor: [0.90, 0.86, 0.62],
+      thermal: { k: 0.17, c: 1970, Tb: 673, Lv: 0.30e6, hv: 31700, M: 0.885, emis: 0.95,
+                 fuel: true }
     },
     {
       key: 'beer', name: 'Beer', density: 1010,
@@ -155,7 +179,9 @@
       foam: 14, foamLife: 5.0, drag: 0.02,
       absorb: [0.42, 0.95, 3.20], scatter: [0.09, 0.05, 0.015],
       ior: 1.34, metal: 0, rough: 0.0,
-      foamColor: [0.97, 0.94, 0.86]
+      foamColor: [0.97, 0.94, 0.86],
+      // five per cent of alcohol does not make it burn: it boils like water
+      thermal: { k: 0.58, c: 4050, Tb: 373.15, Lv: 2.26e6, hv: 4890, M: 0.018, emis: 0.96 }
     },
     {
       key: 'mercury', name: 'Mercury', density: 13534,
@@ -165,7 +191,9 @@
       foam: 0, foamLife: 0.2, drag: 0.01,
       absorb: [0, 0, 0], scatter: [0, 0, 0],
       ior: 1.0, metal: 1, rough: 0.06,
-      foamColor: [0.85, 0.85, 0.88]
+      foamColor: [0.85, 0.85, 0.88],
+      // a polished metal: it hardly radiates and hardly absorbs radiation
+      thermal: { k: 8.3, c: 140, Tb: 630, Lv: 0.295e6, hv: 7110, M: 0.2006, emis: 0.10 }
     }
   ];
 
@@ -205,7 +233,7 @@
    */
   Fluid.arenaBytes = function (m, cells) {
     var f32 = 26 * m + 2 * m * MAXN + 2 * MAX_SLOTS * SLOT_STRIDE
-            + MAX_MAT * MAT_STRIDE;
+            + MAX_MAT * MAT_STRIDE + (2 + 2 * SKIN_N) * m;
     var i32 = 6 * m + m * MAXN + 2 * cells;
     return (f32 + i32) * 4 + 64;
   };
@@ -291,6 +319,9 @@
     this.bdist = f32(m);
     this.foam = f32(m);
     this.mat = i32(m);                // which liquid is in this particle
+    this.temp = f32(m);               // the temperature of its body, K
+    this.skin = f32(m * SKIN_N);      // the profile under its free surface, K (fire.js)
+    this.burnt = f32(m);              // the fraction that has boiled or burnt off
     /*
      * The table of liquid properties lies in the same shared memory as the particles:
      * the worker threads read it directly, with no message passing.
@@ -311,6 +342,7 @@
     this._svx = f32(m); this._svy = f32(m);
     this._sf = f32(m);
     this._smat = i32(m);
+    this._sskin = f32(m * SKIN_N);
     this.perm = i32(m);
     this.cellOf = i32(m);
     /*
@@ -525,6 +557,8 @@
     this.vx[i] = vx || 0; this.vy[i] = vy || 0;
     this.foam[i] = 0; this.rho[i] = this.rho0;
     this.mat[i] = mat || 0;
+    this.temp[i] = T_AMBIENT; this.burnt[i] = 0;
+    for (var k = 0, o = i * SKIN_N; k < SKIN_N; k++) this.skin[o + k] = T_AMBIENT;
     return i;
   };
 
@@ -534,6 +568,8 @@
       this.px[i] = this.px[last]; this.py[i] = this.py[last];
       this.vx[i] = this.vx[last]; this.vy[i] = this.vy[last];
       this.foam[i] = this.foam[last]; this.mat[i] = this.mat[last];
+      this.temp[i] = this.temp[last]; this.burnt[i] = this.burnt[last];
+      for (var k = 0; k < SKIN_N; k++) this.skin[i * SKIN_N + k] = this.skin[last * SKIN_N + k];
     }
   };
 
@@ -552,6 +588,14 @@
         this.add(x + (Math.random() - 0.5) * dp * jitter,
                  y + (Math.random() - 0.5) * dp * jitter, 0, 0, mat || 0);
       }
+    }
+  };
+
+  /* Heat particles i0 … n−1 through, body and skin alike, to T kelvin. */
+  Fluid.prototype.setTemp = function (i0, T) {
+    for (var i = i0; i < this.n; i++) {
+      this.temp[i] = T;
+      for (var k = 0; k < SKIN_N; k++) this.skin[i * SKIN_N + k] = T;
     }
   };
 
@@ -606,6 +650,17 @@
     qx.set(sqx.subarray(0, n)); qy.set(sqy.subarray(0, n));
     vx.set(svx.subarray(0, n)); vy.set(svy.subarray(0, n));
     fm.set(sf.subarray(0, n)); mt.set(smt.subarray(0, n));
+    // the heat travels with the particle; sx is free again and serves as scratch
+    var tp = this.temp, bt = this.burnt, sk = this.skin, ssk = this._sskin, k;
+    for (i = 0; i < n; i++) sx[i] = tp[perm[i]];
+    tp.set(sx.subarray(0, n));
+    for (i = 0; i < n; i++) sx[i] = bt[perm[i]];
+    bt.set(sx.subarray(0, n));
+    for (i = 0; i < n; i++) {
+      var a = perm[i] * SKIN_N, b = i * SKIN_N;
+      for (k = 0; k < SKIN_N; k++) ssk[b + k] = sk[a + k];
+    }
+    sk.set(ssk.subarray(0, n * SKIN_N));
     this.gridN = n;          // everything past this is not in the grid yet
   };
 
@@ -1949,5 +2004,6 @@
   return { Fluid: Fluid, Diffuse: Diffuse, Emitter: Emitter,
            MAXN: MAXN, buildBoundaryTable: buildBoundaryTable,
            MATERIALS: MATERIALS, MIX_COHESION: MIX_COHESION,
-           REF_DENSITY: REF_DENSITY, BUOY_GAIN: BUOY_GAIN };
+           REF_DENSITY: REF_DENSITY, BUOY_GAIN: BUOY_GAIN,
+           SKIN_N: SKIN_N, T_AMBIENT: T_AMBIENT };
 }));

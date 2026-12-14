@@ -8,7 +8,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '9';        // busts the worker cache on edits
+  var APP_VERSION = '11';        // busts the worker cache on edits
   var CW = 1280, CH = 720;
   var WORLD_W = 8.0, WORLD_H = 4.5;
   var PX_PER_M = CW / WORLD_W;
@@ -35,6 +35,7 @@
     brush: 26,          // pixels
     stirStrength: 0.5,  // how strongly the water clings to the cursor
     solid: null, fluid: null, diffuse: null, emitter: null, renderer: null,
+    fire: null, gas: null,   // the heat in the liquid (fire.js) and the air above it (gas.js)
     fallback: null,
     time: 0,
     maxLive: 26000, throttled: false,
@@ -51,7 +52,9 @@
       // around 0.8 — bright, but with room to spare before white, so that the water
       // is left some space to show its colour against the light
       foamLight: 0.42, backLight: 0.95, fill: 3.2,
-      diffuseScale: 2.8, time: 0
+      diffuseScale: 2.8, time: 0,
+      // the fire: the camera exposure relative to a 1400 K flame, and the heat shimmer
+      fireExposure: 1.0, haze: 1.0
     }
   };
 
@@ -114,7 +117,23 @@
       app.renderer.calibrate(q.dpPx, fluid.h * PX_PER_M * 1.6);
       app.renderer.setMaterials(WaterSolver.MATERIALS);
       app.renderer.uploadSdf(solid);
+      // the air for the fire lives on the GPU; without it nothing can burn
+      if (!app.gas && !app.gasFailed) {
+        try {
+          app.gas = new WaterGas.Gas(app.renderer, {
+            width: WORLD_W, height: WORLD_H, cell: CELL_PX / PX_PER_M, maxParticles: 22000
+          });
+          app.renderer.fire = app.gas;
+        } catch (e) {
+          app.gasFailed = true;
+          console.error(e);
+          note('Fire is unavailable: ' + e.message);
+        }
+      }
+      if (app.gas) app.gas.reset();
     }
+    app.fire = new WaterFire.Fire(fluid);
+    app.fire.gas = app.gas;
     emitter.mat = app.material;
     syncUI();
   }
@@ -202,6 +221,12 @@
     // The dam: a partition, with water poured on the left
     dam: function (s) {
       s.paintRect(3.05, 0.9, 3.25, 4.2, 1);
+    },
+
+    // The fryer: a steel vat of oil left on the heat
+    fryer: function (s) {
+      s.paintRect(3.25, 3.80, 3.40, 4.5, 1);
+      s.paintRect(4.60, 3.80, 4.75, 4.5, 1);
     }
   };
 
@@ -211,9 +236,21 @@
     scenes[name](app.solid);
     app.solid.rebuild();
     app.fluid.clear(); app.diffuse.clear();
+    if (app.gas) app.gas.reset();
+    if (app.fire) app.fire.clear();
     if (app.renderer.ok) app.renderer.uploadSdf(app.solid);
     if (withWater) {
       if (name === 'dam') app.fluid.fillRect(0.2, 1.35, 2.95, 4.4, 0.02);
+      else if (name === 'fryer') {
+        /*
+         * At 360 °C the oil is past its smoke point and short of the ~400 °C where it
+         * lights by itself: a flame at the surface sets the vat going. Cold, the same
+         * oil needs ten seconds of torch, and more before the patch it heated holds a
+         * flame on its own.
+         */
+        app.fluid.fillRect(3.4, 4.0, 4.6, 4.45, 0.02, 1);
+        app.fluid.setTemp(0, 633);
+      }
       else app.fluid.fillRect(0.3, 3.3, WORLD_W - 0.3, 4.4, 0.02);
     }
     if (!app.pool || !app.pool.busy) snapshot();
@@ -264,6 +301,7 @@
     else if (k === '3') setTool('water');
     else if (k === '4') setTool('tap');
     else if (k === '5') setTool('push');
+    else if (k === '6') setTool('fire');
     else if (k === ' ') { app.paused = !app.paused; syncUI(); e.preventDefault(); }
     else if (k === 'c') { app.fluid.clear(); app.diffuse.clear(); }
     else if (k === 'x') { loadScene('empty', false); }
@@ -342,6 +380,7 @@
   /* The loop                                                            */
 
   var DT = 1 / 60;              // the reference step: one per drawn frame at speed 1
+  var gasClock = 0;             // the model time the air has been stepped to
   var MAX_STEPS = 4;            // the ceiling of physics steps per frame
   var stepDt = DT;              // the current physics step, in model seconds
 
@@ -418,6 +457,9 @@
    * in multi-threaded mode the worker threads edit those very same arrays.
    */
   function idleWindow(dt) {
+    // The heat first, while the surface normals still belong to these particles:
+    // everything below adds or removes some.
+    if (!app.paused && dt > 0 && app.fire) app.fire.step(dt);
     if (wallDirty) {
       app.solid.rebuild();
       var killed = app.fluid.removeInside();
@@ -606,8 +648,16 @@
       diffuse = timeDiffuse(diffuse, diffuseLead);
     }
     app.render.time = app.time + renderLead;
+    // The air: it is stepped by the model time the liquid lived through this frame.
+    if (app.gas) {
+      var t = app.gas.torch;
+      t.on = mouse.down && mouse.inside && app.tool === 'fire' && mouse.button === 0;
+      t.x = mouse.x; t.y = mouse.y;
+      app.gas.step(app.time - gasClock, app.fire, app.view || app.fluid);
+    }
+    gasClock = app.time;
     if (app.renderer.ok) {
-      if (app.graphics === 'simple') app.renderer.drawSimple(view);
+      if (app.graphics === 'simple') app.renderer.drawSimple(view, app.render);
       else app.renderer.draw(view, diffuse, app.render);
     }
     else app.fallback(view, diffuse);
@@ -630,7 +680,15 @@
     if (!mouse.inside) return;
     var x = mouse.x * PX_PER_M, y = mouse.y * PX_PER_M;
     curCtx.save();
-    if (app.tool === 'tap') {
+    if (app.tool === 'fire') {
+      // the torch: a nozzle from above, its flame blowing down out of it
+      curCtx.strokeStyle = 'rgba(255,170,90,0.9)';
+      curCtx.lineWidth = 2;
+      curCtx.beginPath(); curCtx.moveTo(x - 4, y - 40); curCtx.lineTo(x - 4, y - 6);
+      curCtx.lineTo(x + 4, y - 6); curCtx.lineTo(x + 4, y - 40); curCtx.stroke();
+      curCtx.setLineDash([3, 3]);
+      curCtx.beginPath(); curCtx.arc(x, y, 5, 0, 6.284); curCtx.stroke();
+    } else if (app.tool === 'tap') {
       curCtx.strokeStyle = 'rgba(120,200,255,0.9)';
       curCtx.lineWidth = 2;
       curCtx.beginPath(); curCtx.arc(x, y, 12, 0, 6.284); curCtx.stroke();
@@ -834,6 +892,9 @@
         ? ' · gpu ' + app.renderer.timer.total.toFixed(1) + ' ms' : '') +
       ' · ' + (app.threads > 1 ? app.threads + ' threads' : '1 thread') +
       (app.graphics === 'simple' ? ' · simple' : ' · pretty');
+    if (app.fire && app.gas && app.gas.active && app.fire.vapour > 1e-5)
+      // what a calorimeter would call it: the mass the pool loses, times 37 MJ/kg
+      s += ' · fire ' + (app.fire.vapour * 37e3).toFixed(0) + ' kW/m';
     if (app.speed !== 1) s += ' · speed ×' + app.speed.toFixed(2);
     if (app.throttled) s += ' · the tap is paused (load)';
     else if (app.fluid.n >= app.maxLive) s += ' · limit ' + app.maxLive;

@@ -140,6 +140,7 @@
         <button data-tool="water">Pour <kbd>3</kbd></button>
         <button data-tool="tap">Tap <kbd>4</kbd></button>
         <button data-tool="push">Push <kbd>5</kbd></button>
+        <button data-tool="fire">Torch <kbd>6</kbd></button>
         <button id="btnHelp">Help</button>
       </div>
       <h2>Liquid <span id="matNote"></span></h2>
@@ -164,6 +165,7 @@
         <button data-scene="funnel">Funnel</button>
         <button data-scene="steps">Steps</button>
         <button data-scene="dam" data-water="1">Dam</button>
+        <button data-scene="fryer" data-water="1">Fryer</button>
       </div>
       <label>Time speed <span id="sSpeedv">1.00</span>
         <input type="range" id="sSpeed" min="0.05" max="3" step="0.05"></label>
@@ -306,11 +308,18 @@
             a hand through it. Water clings to a moving body, so a
             <b>still cursor slows the flow down instead</b>, acting as
              a barrier. Force and radius are adjustable.</td></tr>
+          <tr><td>Torch</td><td>a propane flame, 2000 K, blowing down out of the cursor.
+            Hold it to oil: the surface has to reach its flash point, about 315 °C,
+            before the vapour above it will light, which takes about ten seconds on cold
+            oil. Take the torch away at once and the flame dies, its heat sinking into the
+            cold oil below. Hold it a few seconds longer and the patch it heated keeps
+            burning, and the fire creeps out over the cold oil. Water only steams. The
+            <b>Fryer</b> scene is a vat of oil already at 360 °C, smoking, ready to catch.</td></tr>
         </table>
 
         <h3 style="margin-top:18px">Keys</h3>
         <table>
-          <tr><td>1 … 5</td><td>tools</td></tr>
+          <tr><td>1 … 6</td><td>tools</td></tr>
           <tr><td>Space</td><td>pause</td></tr>
           <tr><td>C / X</td><td>drain the water / erase the walls</td></tr>
           <tr><td>F</td><td>tap on-off</td></tr>
@@ -327,9 +336,11 @@
 
 <script src="js/sdf.js"></script>
 <script src="js/solver.js"></script>
+<script src="js/fire.js"></script>
 <script src="js/parstep.js"></script>
 <script src="js/parallel.js"></script>
 <script src="js/render.js"></script>
+<script src="js/gas.js"></script>
 <script src="js/main.js"></script>
 </body>
 </html>

@@ -1274,7 +1274,7 @@
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   };
 
-  Renderer.prototype.drawSimple = function (fluid) {
+  Renderer.prototype.drawSimple = function (fluid, p) {
     var gl = this.gl, W = this.W, H = this.H, u;
 
     // the CPU side first: a timer query would count the GPU waiting for it as GPU time
@@ -1310,6 +1310,11 @@
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
     }
     gl.bindVertexArray(null);
+    // the fire (gas.js), blended over
+    if (this.fire && this.fire.visible()) {
+      this.timer.begin('fire');
+      this.fire.overlay(p || {});
+    }
     this.timer.endFrame();
   };
 
@@ -1475,12 +1480,21 @@
     }
     gl.bindVertexArray(null);
 
+    // ---- 6b. the fire (gas.js): over everything behind it, before the bloom ----
+    var lit = this.hdr;
+    if (this.fire && this.fire.visible()) {
+      T.begin('fire');
+      if (!this.hdr2) this.hdr2 = makeTarget(gl, W, H, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR);
+      this.fire.composite(this.hdr.tex, this.hdr2, p);
+      lit = this.hdr2;
+    }
+
     // ---- 7. the halo from the highlights ----
     T.begin('bloom');
     var bw = this.bloomA.w, bh = this.bloomA.h;
     gl.useProgram(this.pBright);
     u = this.pBright._u;
-    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.hdr.tex);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, lit.tex);
     gl.uniform1i(u.uSrc, 0);
     gl.uniform2f(u.uSrcRes, W, H);
     gl.uniform1f(u.uThresh, p.bloomThresh);
@@ -1503,7 +1517,7 @@
     T.begin('post');
     gl.useProgram(this.pPost);
     u = this.pPost._u;
-    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.hdr.tex);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, lit.tex);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.bloomA.tex);
     gl.uniform1i(u.uSrc, 0); gl.uniform1i(u.uBloom, 1);
     gl.uniform2f(u.uRes, W, H);
@@ -1516,6 +1530,8 @@
 
   return {
     Renderer: Renderer,
+    // for gas.js, which renders with the same context
+    util: { program: program, makeTarget: makeTarget, VS_FULL: VS_FULL },
     // exposed outwards so that the test can compute the field by the same formulas
     splat: {
       K: SPLAT_K, EDGE: SPLAT_EDGE, STRETCH_CAP: STRETCH_CAP,

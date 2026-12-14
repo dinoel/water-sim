@@ -754,7 +754,141 @@ console.log('\n[slow motion: damping does not depend on the step]');
      'kept only ' + (naive * 100).toFixed(0) + '% — this is what the budget prevents');
 })();
 
-/* ---------- 18. performance ------------------------------------------- */
+/* ---------- 18. heat in the liquid: ignition and burning ------------- */
+console.log('\n[heat in the liquid: ignition and burning]');
+(function () {
+  var FIRE = require('../js/fire.js');
+  var dp = 7.5 / 160;
+
+  /* A settled pool of one liquid, its normals computed by a real step. */
+  function pool(mat) {
+    var s = new SDF.Solid(320, 180, 0.025); s.addBorder(3); s.rebuild();
+    var f = new WS.Fluid({ width: 8, height: 4.5, spacing: dp, maxParticles: 22000, solid: s });
+    f.fillRect(0.3, 3.8, 7.7, 4.4, 0.02, mat);   // wall to wall, so it lies still
+    for (var t = 0; t < 120; t++) f.step(1 / 60);
+    return f;
+  }
+  /* Radiation of q W/m² falling from the half-space above, in the form gas.js gives. */
+  function radiant(q, Tg) {
+    return { sample: function (x, y, o) {
+      o.qIso = q / 2; o.qDirX = 0; o.qDirY = -q / 2;
+      o.T = Tg || 293.15; o.Yo = 0.233; o.speed = 0; o.Yf = 0; return o;
+    } };
+  }
+  // the particles on top of the middle of the pool
+  function topOf(f) {
+    var best = -1;
+    for (var i = 0; i < f.n; i++)
+      if (Math.abs(f.px[i] - 4.0) < dp && (best < 0 || f.py[i] < f.py[best])) best = i;
+    return best;
+  }
+
+  var oil = pool(1), fire = new FIRE.Fire(oil);
+  ok('without heat nothing happens', (function () {
+    for (var t = 0; t < 60; t++) fire.step(1 / 60);
+    return fire.nSrc === 0 && Math.abs(oil.temp[topOf(oil)] - 293.15) < 1e-3;
+  })(), 'sources ' + fire.nSrc);
+
+  /*
+   * A surface heated by a constant flux q climbs as ΔT = 2q·sqrt(t/(π·kρc)) while the
+   * heat has not reached the bottom of the profile. So under 60 kW/m² (57 absorbed)
+   * olive oil reaches its flash point, 315 °C, in (π·kρc/4)·(ΔT/q)² = 6.5 s if nothing
+   * were lost; reradiation and convection take ~10 % of the flux near the end.
+   */
+  fire.gas = radiant(60000);
+  var i0 = topOf(oil), tFlash = -1, t;
+  for (t = 0; t < 30 * 60; t++) {
+    fire.step(1 / 60);
+    if (oil.skin[i0 * WS.SKIN_N] >= 588) { tFlash = (t + 1) / 60; break; }
+  }
+  ok('olive oil under a blowtorch reaches its flash point in seconds, as conduction predicts',
+     tFlash > 6.0 && tFlash < 9.0, 'at ' + tFlash.toFixed(2) + ' s, 6.5 s without losses');
+
+  /*
+   * Burning: a large pool fire gives its own surface 20-40 kW/m² back, and olive oil
+   * burns at it at the 30-40 g/m²·s measured for edible and heavy oils. Measured once
+   * the surface has reached its steady temperature.
+   */
+  var oil2 = pool(1), fire2 = new FIRE.Fire(oil2);
+  fire2.gas = radiant(35000, 1100);
+  var mass0 = 0, Ts = 0, k2 = topOf(oil2);
+  for (t = 0; t < 40 * 60; t++) { fire2.step(1 / 60); fire2.takeSources(); }
+  var src, kg = 0, width = 0;
+  for (t = 0; t < 10 * 60; t++) {
+    fire2.step(1 / 60);
+    src = fire2.takeSources();
+    for (var q = 0; q < src.n; q++) kg += src.data[q * FIRE.SRC + 2];
+    width += fire2.exposed * dp / 600;
+  }
+  // the sources are per metre of depth, one particle width of surface each
+  var flux = kg / 10 / width;
+  Ts = oil2.skin[k2 * WS.SKIN_N] - 273.15;
+  ok('a burning pool evaporates at the measured burning rate of oils',
+     flux > 0.020 && flux < 0.050, (flux * 1000).toFixed(1) + ' g/m²·s, surface at ' +
+     Ts.toFixed(0) + ' °C (it decomposes at 400)');
+  ok('the burning surface stays below the decomposition point', Ts < 400.5 && Ts > 330,
+     Ts.toFixed(1) + ' °C');
+
+  /*
+   * Water under the same flame never gets past 100 °C, and goes off as steam, not fuel.
+   * Its surface stays a few degrees under: evaporating into the air above already takes
+   * all the flame gives it, as on a pan of water over a burner.
+   */
+  var wat = pool(0), fw = new FIRE.Fire(wat);
+  fw.gas = radiant(35000, 1100);
+  var steam = 0, fuel = 0, hottest = 0;
+  for (t = 0; t < 40 * 60; t++) {
+    fw.step(1 / 60);
+    src = fw.takeSources();
+    for (q = 0; q < src.n; q++) { fuel += src.data[q * FIRE.SRC + 2]; steam += src.data[q * FIRE.SRC + 3]; }
+    for (var i = 0; i < wat.n; i++) hottest = Math.max(hottest, wat.skin[i * WS.SKIN_N]);
+  }
+  ok('water under a flame stays under 100 °C and gives steam, not fuel',
+     hottest <= 373.16 && hottest > 360 && steam > 0 && fuel === 0,
+     'hottest ' + (hottest - 273.15).toFixed(2) + ' °C, steam ' + (steam * 1000).toFixed(0) + ' g/m');
+
+  /* A heated surface that goes under folds its profile back into the body, heat and all. */
+  var f3 = pool(1), fire3 = new FIRE.Fire(f3);
+  fire3.gas = radiant(30000);
+  for (t = 0; t < 120; t++) fire3.step(1 / 60);
+  var k3 = topOf(f3), N = WS.SKIN_N, D = FIRE.SKIN_D, thick = dp * Math.sqrt(3) / 2;
+  var heat = 0;
+  for (var k = 0; k < N; k++) heat += D[k] * f3.skin[k3 * N + k];
+  heat += (thick - D[0] - D[1] - D[2] - D[3]) * f3.temp[k3];
+  f3.nrmX[k3] = 0; f3.nrmY[k3] = 0;              // as if it had gone under
+  fire3.gas = null;
+  fire3.step(1 / 60);
+  var after = thick * f3.temp[k3], hot = f3.skin[k3 * N];
+  ok('a surface that goes under keeps its heat', Math.abs(after - heat) < 1e-6 * heat &&
+     hot === f3.temp[k3], 'body now ' + (f3.temp[k3] - 273.15).toFixed(2) + ' °C');
+
+  /*
+   * The heat belongs to the particle: it moves with it through sorting and removal. Each
+   * particle is tagged by number; after a step every tag must sit on a particle that is
+   * where the tagged one was, give or take one frame of motion.
+   */
+  var f4 = pool(1), wasX = [], wasY = [];
+  f4.vx[3] += 0.5;                                // stir it, so the sort has work to do
+  for (i = 0; i < f4.n; i++) {
+    f4.temp[i] = 1000 + i; wasX.push(f4.px[i]); wasY.push(f4.py[i]);
+    for (k = 0; k < N; k++) f4.skin[i * N + k] = 1000 + i + 0.25 * k;
+  }
+  f4.step(1 / 60);
+  var lastTag = f4.temp[f4.n - 1];
+  f4.remove(5);
+  var moved = 0, worst = 0, far = 0;
+  for (i = 0; i < f4.n; i++) {
+    var id = f4.temp[i] - 1000;
+    if (id !== i) moved++;
+    for (k = 0; k < N; k++) worst = Math.max(worst, Math.abs(f4.skin[i * N + k] - f4.temp[i] - 0.25 * k));
+    far = Math.max(far, Math.hypot(f4.px[i] - wasX[id], f4.py[i] - wasY[id]));
+  }
+  ok('the heat moves with its particle through sorting and removal',
+     moved > f4.n / 10 && worst === 0 && far < dp && f4.temp[5] === lastTag,
+     moved + ' of ' + f4.n + ' reordered, farthest ' + (far * 100).toFixed(2) + ' cm from its tag');
+})();
+
+/* ---------- 19. performance ------------------------------------------- */
 console.log('\n[performance]');
 (function () {
   var f = damResult;

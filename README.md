@@ -273,6 +273,84 @@ The position correction is bounded from above (0.35·dp per iteration): without 
 strong impact pushed a particle through a thin wall past its middle, and it was thrown out
 on the other side.
 
+## Fire
+
+Oil burns. Take the **Torch** (`6`) and hold it to oil. The surface has to reach the
+flash point, about 315 °C, before the vapour over it will light, and that takes seconds
+of torch. Water under the same flame only steams. The **Fryer** scene is a vat of oil
+already at 360 °C, past its smoke point and smoking: a touch of the torch sets it going,
+and it keeps burning on its own.
+
+Nothing in between is scripted. Whether a spot lights, whether the flame holds and how
+fast the pool burns down all come out of one loop. The flame heats the surface, the
+surface gives off vapour, and the vapour burns. Two files share that loop.
+
+**The liquid, `js/fire.js` (CPU).** Oil lights when the top fraction of a millimetre of
+it is hot, while a particle is several centimetres of oil. So every particle on the free
+surface carries a profile of four nodes, 0.2 to 5.4 mm thick, under its surface. The
+heat that reaches the surface is conducted down through them implicitly:
+
+- radiation from the gas, the two angular moments of the field marched over it;
+- convection from the gas beside it;
+- its own reradiation.
+
+The surface evaporates by Clausius–Clapeyron with Stefan flow, and the vapour condenses
+back where the air above holds more of it than the surface would. Oil does not boil: at
+400 °C it decomposes, and the heat past that point goes into vapour. When a particle goes
+under, its profile is folded back into its body with the heat it held.
+
+**The air, `js/gas.js` (GPU).** A grid of 2.5 cm cells over the whole tank, 320 × 180,
+solved as stable fluids:
+
+- **Buoyancy** comes from temperature and composition. Steam is light; the fuel vapour is
+  heavy and settles.
+- **Advection** is MacCormack, in the conserved variables: density, and the masses of
+  fuel, oxygen, soot and water vapour. Temperature comes back out of the moles in a
+  cell. Mixed in mass fractions instead, the vapour put into still air vanished.
+- **Combustion** is limited by mixing, as fire codes treat it. A cell burns when it, or
+  a cell beside it, is hot enough to light the mixture. What it can burn must be able to
+  hold a flame at 1350 K; anything leaner does not burn.
+- **Soot** forms in the flame, and also where fuel cracks in hot gas short of oxygen. It
+  burns off in hot air.
+- **Radiation** is a 16-ray march through soot, the products and the fuel vapour itself.
+  What reaches the liquid is the heat that keeps the pool burning.
+
+The fuel in the gas is not whole oil molecules (0.885 kg/mol). What oil gives off at
+400 °C has cracked into fatty acids, acrolein and alkenes, so the gas carries it as a
+surrogate about the weight of heptane, 0.1 kg/mol. Fire codes treat heavy fuels the same
+way.
+
+**What it reproduces:**
+
+- Olive oil under a blowtorch reaches its flash point in about 8 s, as conduction
+  predicts.
+- The Fryer vat burns at 60–70 g/m²·s with about 37 kW/m² reaching its surface. That is
+  the range of large, radiation-dominated pool fires.
+- The cool vapour dome between the flame and the pool absorbs a third to a half of what
+  the flame sends down. That is measured in large pool fires, and the radiation through
+  the fuel vapour is there for it: without it the vat burnt two to three times too fast.
+  The same dome shows as the dark zone at the base of the flame.
+- Cold oil takes about ten seconds of torch to light. Take the torch away at once and
+  the flame dies: it sends back less heat than is conducted into the cold oil below, so
+  the surface falls under its flash point within seconds. Held about five seconds past
+  ignition, the patch it heated is deep enough to keep burning. The fire then creeps out
+  over the cold oil, from 15 to 120 g/s per metre of depth in half a minute. Cooking oil
+  is known for this: it will not stay lit from a match.
+
+**What it does not do:**
+
+- **It is two-dimensional.** The fire is a slice of a fire that runs on through the depth
+  of the tank: a line fire. For the same heat per metre such fires are taller than round
+  ones, around 0.035·Q′^(2/3) m for Q′ in kW/m. A burning vat 1.2 m wide would stand
+  higher than the 4.5 m tank.
+- **Mass is not exact.** The gas grid is collocated, and its pressure solve does not hold
+  mass exactly where gas expands hard. Next to a burning surface part of the vapour is
+  lost before it can burn: the heat released in the flame comes to a quarter to a third
+  of what the vapour carries. Heavy oil smoke flowing over a wall gains some. A staggered
+  (MAC) grid is the fix.
+- **Some constants are fitted.** Soot formation, fuel cracking and the mixing below the
+  grid are models with fitted constants. They are listed at the top of `gas.js`.
+
 ## The render
 
 There are two graphics modes. **Simple** is on by default and is meant for weak graphics
@@ -419,7 +497,7 @@ transparent water against a black background physically ought to be black.
 
 | | |
 |---|---|
-| `1`…`5` | wall, eraser, water, tap, push |
+| `1`…`6` | wall, eraser, water, tap, push, torch |
 | right button | erase |
 | `Space` | pause |
 | `C` / `X` | drain the water / erase the walls |
@@ -433,7 +511,7 @@ the sliders on the fly.
 ## Tests
 
 ```bash
-node test/test.js       # 76 checks of the physics and the render
+node test/test.js       # 83 checks of the physics, the heat and the render
 node test/parallel.js   # multi-threading: a bit-for-bit match with a single thread
 node test/bench.js      # a breakdown of the step by parts
 ```
@@ -441,7 +519,7 @@ node test/bench.js      # a breakdown of the step by parts
 The number of steps and the density in the multi-threaded test are set by environment
 variables: `STEPS=500 DP=0.026 node test/parallel.js`.
 
-76 checks without a browser: normalisation of the kernels, the boundary integral, the
+83 checks without a browser: normalisation of the kernels, the boundary integral, the
 measured ρ₀, stratification of the liquids (oil floats up, mercury sinks, beer and water
 do not separate, three layers settle by density),
 the SDF and the normals, hydrostatics (water at rest neither flows nor compresses with
@@ -451,7 +529,9 @@ coincident particles, filling a tank with the
 tap to the brim, drawing a wall straight over the water, the connectedness and visibility
 of a jet under acceleration up to 10 m/s at all three quality levels, convergence to the
 Koshizuka & Oka experiment, slow motion damping the water no differently from ordinary
-playback, and a performance watchdog.
+playback, the liquid side of fire (the flash point under a blowtorch, the burning rate of
+oil, water that steams instead of burning, heat that stays with its particle through
+sorting), and a performance watchdog.
 
 ## Performance
 
