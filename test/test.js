@@ -888,6 +888,50 @@ console.log('\n[heat in the liquid: ignition and burning]');
      moved + ' of ' + f4.n + ' reordered, farthest ' + (far * 100).toFixed(2) + ' cm from its tag');
 })();
 
+/* ---------- liquid contacts and the torch ------------------------------ */
+(function () {
+  var Fire = require('../js/fire.js').Fire, dp = 0.045;
+  var f = new WS.Fluid({ width: 1, height: 1, spacing: dp, maxParticles: 8 });
+  var heat = new Fire(f), dt = 1/60;
+  var oil = f.materials[1].thermal;
+  var vapour = oil.M * 12187 / 588 * Math.exp(-oil.hv * (1/588 - 1/oil.Tb));
+  ok('oil vapour at the flash point is near 45 g/m³', near(vapour, 0.045, 0.002));
+
+  function pair(mat, vertical) {
+    f.clear(); heat.clear();
+    f.add(0.5, 0.5, 0, 0, 1);
+    f.add(0.5 + (vertical ? 0 : dp), 0.5 + (vertical ? dp : 0), 0, 0, mat);
+    f.qx.set(f.px); f.qy.set(f.py); f.sortParticles();
+    f.nrmX.fill(0); f.nrmY.fill(0);
+  }
+  pair(1, false);
+  f.nrmY.fill(1);
+  f.skin[0] = 570;
+  heat.step(dt);
+  ok('surface stress moves oil and heat toward the colder end',
+     f.vx[0] > 0 && f.vx[1] > 0 && f.vy[1] === 0 && f.skin[WS.SKIN_N] > 294);
+  ok('the torch reads the nearby skin only',
+     near(heat.temperatureAt(0.5, 0.4), f.skin[0], 0.001) && heat.temperatureAt(0.1, 0.4) === null);
+
+  pair(1, false);
+  heat.heater = { left: 0.48, right: 0.52, bottom: 0.52, T: 653, conductance: 1200 };
+  heat.step(dt);
+  ok('the plate heats oil from below', f.temp[0] > f.temp[1] && f.temp[1] >= 293.14);
+  heat.clear();
+  ok('changing scene clears the heater and surface readings', !heat.heater && !heat.exposed);
+
+  pair(0, true);
+  heat.step(dt);
+  ok('cold oil and water do not flash', heat.nSrc === 0 && f.vy[0] === 0);
+  f.setTemp(0, 633); f.setTemp(1, WS.T_AMBIENT);
+  heat.step(dt);
+  var steam = 0;
+  for (var k = 0; k < heat.nSrc; k++) steam += heat.src[6*k+3];
+  var loss = f.burnt[1] * f.materials[0].density * dp*dp * Math.sqrt(3)/2;
+  ok('steam from submerged water lifts and cools the oil and accounts for water loss',
+     steam > 0 && near(steam, loss, 1e-8) && f.vy[0] < -0.5 && f.temp[0] < 633);
+})();
+
 /* ---------- 19. performance ------------------------------------------- */
 console.log('\n[performance]');
 (function () {

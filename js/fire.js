@@ -39,11 +39,11 @@
   // |nrm| of a particle on the free surface is ~1.05-1.1, inside the liquid ~0.04
   var SURF_N = 0.5;
   /*
-   * Convection between the gas and the surface. Still air gives ~8 W/m²·K; a flame
+   * Convection between the gas and the surface. Still air gives ~10 W/m²·K; a flame
    * licking the surface or a torch jet blowing on it several times more. A plain linear
    * fit in the gas speed — the torch at 6 m/s comes to ~60, a blowtorch's ~100 kW/m².
    */
-  var H_NAT = 8, H_FORCED = 8;
+  var H_NAT = 10, H_FORCED = 8;
   var MAX_SRC = 16384;
   var MIN_FLUX = 1e-4;        // kg/m²·s: below this a surface sends no fuel to the gas
   var MIN_STEAM = 1e-3;       // ... and no steam: warm water breathes, it does not steam
@@ -66,6 +66,10 @@
     this.vapour = 0;                 // fuel evaporated, kg/s per m of depth (smoothed)
     this.exposed = 0;                // particles with a free surface in the last step
     this.removed = 0;
+    this.heater = opts.heater || null;
+    this.surface = new Float32Array(fluid.max * 3);  // stable while workers sort
+    this._open = new Uint8Array(fluid.max);
+    this._steam = new Float32Array(fluid.max);
     this._g = { qIso: 0, qDirX: 0, qDirY: 0, T: T0, Yo: 0.233, speed: 0, Yf: 0 };
     this._kill = new Int32Array(fluid.max);
     // scratch for the tridiagonal solve
@@ -79,7 +83,21 @@
     this.nSrc = 0;
     return { data: this.src, n: n };
   };
-  Fire.prototype.clear = function () { this.nSrc = 0; this.vapour = 0; };
+  Fire.prototype.clear = function () {
+    this.nSrc = this.vapour = this.exposed = 0;
+    this.heater = null;
+  };
+
+  Fire.prototype.temperatureAt = function (x, y) {
+    var best = Infinity, T = null, a = this.surface;
+    for (var k = 0; k < this.exposed * 3; k += 3) {
+      var dx = a[k] - x, dy = a[k + 1] - y, d = dx * dx + dy * dy * 0.06;
+      if (Math.abs(dx) < 0.09 && dy >= -this.f.dp && dy < 0.4 && d < best) {
+        best = d; T = a[k + 2];
+      }
+    }
+    return T;
+  };
 
   Fire.prototype._push = function (x, y, fuel, steam, E, Ts) {
     if (this.nSrc >= MAX_SRC) { this.dropped++; return; }
@@ -103,12 +121,100 @@
     return h / CP_AIR * Math.log(1 + B);           // h_m·ρ = h/c_p for a Lewis number of one
   }
 
+  // Surface stress is the tangential gradient of surface tension. Oil's
+  // tension falls with temperature, so both ends flow toward the colder end.
+  // The thin film outruns a whole particle. Exchange the heat of the swept
+  // film and its return flow explicitly, conserving the heat of each layer.
+  function marangoni(f, i, j, dx, dy, dt) {
+    var nx = f.nrmX[i] + f.nrmX[j], ny = f.nrmY[i] + f.nrmY[j];
+    var nn = nx * nx + ny * ny;
+    if (nn < 0.5) return;
+    var dot = (dx * nx + dy * ny) / nn;
+    var tx = dx - nx * dot, ty = dy - ny * dot;
+    var r = Math.sqrt(tx * tx + ty * ty);
+    if (r < 0.5 * f.dp) return;
+    var a = i * SKIN_N, b = j * SKIN_N, sk = f.skin;
+    var stress = 0.00007 * (sk[a] - sk[b]) / r;   // Pa
+    var dv = dt * stress / (2 * f.materials[f.mat[i]].density * SKIN_D[0]);
+    f.vx[i] += dv * tx / r; f.vx[j] += dv * tx / r;
+    f.vy[i] += dv * ty / r; f.vy[j] += dv * ty / r;
+    // Viscous shear across a millimetre of hot oil, viscosity ~0.01 Pa s.
+    var swept = Math.min(0.25, Math.abs(stress) * 0.001 / 0.01 * dt / r);
+    for (var k = 0; k < 2; k++) {
+      var heat = (sk[a + k] - sk[b + k]) * swept;
+      sk[a + k] -= heat; sk[b + k] += heat;
+    }
+  }
+
+  // An unresolved film of water in contact with hotter oil flashes to
+  // steam. Charge the oil both sensible and latent heat. Only a submerged
+  // contact can do expansion work on the oil above it.
+  Fire.prototype.boil = function (i, j, area, dt) {
+    var f = this.f, oil = f.materials[f.mat[i]], water = f.materials[f.mat[j]];
+    var th = water.thermal, excess = f.temp[i] - th.Tb;
+    if (excess <= 0) return;
+    var volume = f.dp * f.dp * Math.sqrt(3) / 2;
+    var cost = th.Lv + th.c * Math.max(0, th.Tb - f.temp[j]);
+    var m = Math.min(5000 * excess * area * dt / cost,
+                     (1 - f.burnt[j]) * water.density * volume);
+    if (m <= 0) return;
+    f.temp[i] -= m * cost / (oil.density * oil.thermal.c * (volume - f.dp * SKIN_TOT));
+    f.burnt[j] += m / (water.density * volume);
+    this._steam[j] += m;
+    if (f.py[i] >= f.py[j]) return;
+    // Convert a small fraction of pΔV into kinetic energy of the cap.
+    var work = 0.08 * m * 461.5 * th.Tb;
+    var speed = Math.max(0, -f.vy[i]);
+    var kick = Math.min(6, Math.sqrt(speed * speed + 2 * work / (oil.density * volume))) - speed;
+    if (kick <= 0) return;
+    f.vy[i] -= kick;
+    f.vx[i] += kick * (f.px[i] - f.px[j]) / (2 * f.dp);
+  };
+
+  Fire.prototype.contacts = function (dt) {
+    var f = this.f, dp = f.dp, gs = f.gstart, nx = f.gnx, h = this.heater;
+    var reach = 1.45 * dp, mats = f.materials, sk = f.skin;
+    for (var i = 0; i < f.n; i++) {
+      var oil = mats[f.mat[i]];
+      if (!oil.thermal || !oil.thermal.fuel) continue;
+      var x = f.px[i], y = f.py[i];
+      if (h && x >= h.left && x <= h.right && y > h.bottom - dp && y < h.bottom) {
+        // Thermostatic plate, transfer limited by contact conductance.
+        var q = h.conductance * Math.max(0, h.T - f.temp[i]);
+        f.temp[i] += dt * q / (oil.density * oil.thermal.c * (dp * Math.sqrt(3) / 2 - SKIN_TOT));
+      }
+      if (f.temp[i] < T0 + 0.1 && sk[i * SKIN_N] < T0 + 0.1) continue;
+      var cx = (x / f.cell + 1) | 0, cy = (y / f.cell + 2) | 0;
+      for (var gy = Math.max(0, cy-1); gy <= Math.min(cy+1, f.gny-1); gy++) {
+        var row = gy * nx, end = Math.min(f.n, gs[row + Math.min(nx, cx+2)]);
+        for (var j = gs[row + Math.max(0, cx-1)]; j < end; j++) {
+          if (j === i) continue;
+          var dx = f.px[j]-x, dy = f.py[j]-y, r2 = dx*dx + dy*dy;
+          if (r2 >= reach*reach) continue;
+          var other = mats[f.mat[j]];
+          if (other === oil) {
+            if (this._open[i] && this._open[j] && sk[i*SKIN_N] > sk[j*SKIN_N])
+              marangoni(f, i, j, dx, dy, dt);
+            if (h && i < j) {
+              // Bulk convection inside the heated vat, independent of the skin.
+              var dT = (f.temp[i] - f.temp[j]) * Math.min(0.08, dt * 2);
+              f.temp[i] -= dT; f.temp[j] += dT;
+            }
+          } else if (other.key === 'water' || other.key === 'beer') {
+            this.boil(i, j, 0.5 * dp, dt);
+          }
+        }
+      }
+    }
+  };
+
   /*
    * One physics step. Call it while the solver is idle (the worker threads edit the same
    * arrays), after a step, so that the surface normals belong to these particles.
    */
   Fire.prototype.step = function (dt) {
     var f = this.f, n = f.n;
+    if (!n) this.exposed = 0;
     if (!(dt > 0) || n === 0) return;
     var px = f.px, py = f.py, nrmX = f.nrmX, nrmY = f.nrmY, mat = f.mat;
     var temp = f.temp, skin = f.skin, burnt = f.burnt;
@@ -120,21 +226,35 @@
     var a = this._a, b = this._b, c = this._c, d = this._d;
     var kills = 0, exposed = 0, fuelRate = 0, sur = SURF_N * SURF_N;
 
+    var oil = false;
+    this._steam.fill(0, 0, n);
     for (var i = 0; i < n; i++) {
+      var nl = nrmX[i]*nrmX[i] + nrmY[i]*nrmY[i];
+      var scale = nl > sur ? dp / Math.sqrt(nl) : 0;
+      this._open[i] = nl > sur && (!solid ||
+        solid.sample(px[i]-nrmX[i]*scale, py[i]-nrmY[i]*scale) > 0);
+      if (mats[mat[i]].thermal && mats[mat[i]].thermal.fuel) oil = true;
+    }
+    if (oil) this.contacts(dt);
+
+    for (i = 0; i < n; i++) {
       var th = mats[mat[i]] && mats[mat[i]].thermal;
       if (!th) continue;
       var o = i * SKIN_N;
       var nx = nrmX[i], ny = nrmY[i], nl2 = nx * nx + ny * ny;
-      var ox = 0, oy = 0, open = false;
-      if (nl2 > sur) {
-        var inv = 1 / Math.sqrt(nl2);
-        ox = -nx * inv; oy = -ny * inv;            // the normal points into the liquid
-        var sx = px[i] + ox * dp, sy = py[i] + oy * dp;
-        open = !solid || solid.sample(sx, sy) > 0;
+      if (this._steam[i] > 0) {
+        // Vent up the liquid column, avoiding injection inside the oil.
+        var vent = py[i] - dp;
+        while (vent > dp && f.hasParticleNear(px[i], vent, 0.8*dp)) {
+          if (solid && solid.sample(px[i], vent) < 0) break;
+          vent -= dp;
+        }
+        this._push(px[i], vent, 0, this._steam[i], this._steam[i] * CP_VAP * 1e-3, th.Tb);
+        if (burnt[i] >= 1) { this._kill[kills++] = i; continue; }
       }
       var rhoC = (mats[mat[i]].density) * th.c;     // J/m³·K
 
-      if (!open) {
+      if (!this._open[i]) {
         // Under the surface: the profile goes back into the body, with the heat it held.
         var dev = 0, e = 0;
         for (var k = 0; k < SKIN_N; k++) { dev += Math.abs(skin[o + k] - temp[i]); e += SKIN_D[k] * skin[o + k]; }
@@ -145,6 +265,12 @@
         }
         continue;
       }
+      var inv = 1 / Math.sqrt(nl2);
+      var ox = -nx * inv, oy = -ny * inv;
+      var sx = px[i] + ox * dp, sy = py[i] + oy * dp;
+      this.surface[3*exposed] = px[i];
+      this.surface[3*exposed+1] = py[i];
+      this.surface[3*exposed+2] = skin[o];
       exposed++;
 
       var G = gas ? gas.sample(sx, sy, g) : STILL;
@@ -205,6 +331,7 @@
         }
       }
       var mArea = mDiff * dt + boiled;               // kg per m² of surface, this step
+      this.surface[3*exposed-1] = skin[o];
       if (mArea !== 0) {                              // (what condenses fills the burnt back)
         burnt[i] = Math.max(0, burnt[i] + mArea / (mats[mat[i]].density * thick));
         if (burnt[i] >= 1) this._kill[kills++] = i;

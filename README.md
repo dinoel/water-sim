@@ -275,89 +275,96 @@ on the other side.
 
 ## Fire
 
-Oil burns. Take the **Torch** (`6`) and hold it to oil. The surface has to reach the
-flash point, about 315 °C, before the vapour over it will light, and that takes seconds
-of torch. Water under the same flame only steams. The **Fryer** scene is a vat of oil
-already at 360 °C, past its smoke point and smoking: a touch of the torch sets it going,
-and it keeps burning on its own.
+Select **Fryer** to start with a heated vat of oil at 360 °C. The tap closes and
+the **Torch** tool (`6`) is selected. Hold the left mouse button just above the
+oil so the blue cone reaches it. The reading next to the cursor shows the local
+surface temperature and turns amber around 315 °C. This is the oil's approximate
+flash point. Whether a flame survives after you release the button depends on
+how much heat the oil has stored and how much the flame returns to it.
 
-Nothing in between is scripted. Whether a spot lights, whether the flame holds and how
-fast the pool burns down all come out of one loop. The flame heats the surface, the
-surface gives off vapour, and the vapour burns. Two files share that loop.
+### The liquid
 
-**The liquid, `js/fire.js` (CPU).** Oil lights when the top fraction of a millimetre of
-it is hot, while a particle is several centimetres of oil. So every particle on the free
-surface carries a profile of four nodes, 0.2 to 5.4 mm thick, under its surface. The
-heat that reaches the surface is conducted down through them implicitly:
+In `js/fire.js`, four layers 0.2 to 5.4 mm thick represent the skin of a particle.
+They conduct heat into the bulk and exchange heat with the gas by convection and
+radiation. When a particle goes under, the heat of its skin returns to its body.
+The oil's vapour pressure curve is fitted to about 45 g/m³ at the flash point.
+Evaporation, gas buoyancy and oil fog use the same 100 g/mol surrogate for the
+decomposition products. Above 673 K, surplus heat goes into decomposition.
 
-- radiation from the gas, the two angular moments of the field marched over it;
-- convection from the gas beside it;
-- its own reradiation.
+Surface tension falls with temperature. The resulting Marangoni stress moves
+surface oil toward cooler neighbours. The model also exchanges heat between the
+top two layers of neighbouring particles to represent thin-film circulation.
+The orange strip under the Fryer marks a thermostatic plate. It heats the bottom
+row of oil and the model mixes heat through the bulk.
 
-The surface evaporates by Clausius–Clapeyron with Stefan flow, and the vapour condenses
-back where the air above holds more of it than the surface would. Oil does not boil: at
-400 °C it decomposes, and the heat past that point goes into vapour. When a particle goes
-under, its profile is folded back into its body with the heat it held.
+Water in contact with sufficiently hot oil can boil below the surface. The oil
+supplies the energy to heat and vaporise a thin film of water. Its mass leaves as
+steam and a fraction of the expansion work lifts the oil above the contact.
+This approximates a burst below the particle scale. Individual steam bubbles and
+pressure waves inside the liquid are unresolved.
 
-**The air, `js/gas.js` (GPU).** A grid of 2.5 cm cells over the whole tank, 320 × 180,
-solved as stable fluids:
+### The air
 
-- **Buoyancy** comes from temperature and composition. Steam is light; the fuel vapour is
-  heavy and settles.
-- **Advection** is MacCormack, in the conserved variables: density, and the masses of
-  fuel, oxygen, soot and water vapour. Temperature comes back out of the moles in a
-  cell. Mixed in mass fractions instead, the vapour put into still air vanished.
-- **Combustion** is limited by mixing, as fire codes treat it. A cell burns when it, or
-  a cell beside it, is hot enough to light the mixture. What it can burn must be able to
-  hold a flame at 1350 K; anything leaner does not burn.
-- **Soot** forms in the flame, and also where fuel cracks in hot gas short of oxygen. It
-  burns off in hot air.
-- **Radiation** is a 16-ray march through soot, the products and the fuel vapour itself.
-  What reaches the liquid is the heat that keeps the pool burning.
+`js/gas.js` runs on WebGL2. The 320 × 180 grid has 2.5 cm cells and an open top.
 
-The fuel in the gas is not whole oil molecules (0.885 kg/mol). What oil gives off at
-400 °C has cracked into fatty acids, acrolein and alkenes, so the gas carries it as a
-surrogate about the weight of heptane, 0.1 kg/mol. Fire codes treat heavy fuels the same
-way.
+- A staggered (MAC) grid stores velocities on faces and pressure at centres.
+  Buoyancy, drag, confinement and the torch drive the flow. A weighted Jacobi
+  solve projects it toward the expansion required by the ideal-gas law.
+- Each cell computes outgoing face fluxes once. Adjacent cells use the same
+  fluxes for density, sensible heat, fuel, oxygen, soot and steam. The donor
+  limits the exported mass in fast jets. Moving solids displace gas to open
+  neighbours and hold trapped pockets until they open.
+- Fuel burns where the gas is hot enough and oxygen is available. Cracking can
+  produce soot in oxygen-poor gas. Oxidation releases the energy retained by soot.
+  The status line reports sampled chemical heat release in kW per metre of depth.
+- Sixteen rays per radiation cell estimate how much energy returns to the gas
+  and liquid. The GPU updates this every simulated frame. A fenced readback
+  supplies the liquid at most every other frame.
 
-**What it reproduces:**
+### Reproducing the checks
 
-- Olive oil under a blowtorch reaches its flash point in about 8 s, as conduction
-  predicts.
-- The Fryer vat burns at 60–70 g/m²·s with about 37 kW/m² reaching its surface. That is
-  the range of large, radiation-dominated pool fires.
-- The cool vapour dome between the flame and the pool absorbs a third to a half of what
-  the flame sends down. That is measured in large pool fires, and the radiation through
-  the fuel vapour is there for it: without it the vat burnt two to three times too fast.
-  The same dome shows as the dark zone at the base of the flame.
-- Cold oil takes about ten seconds of torch to light. Take the torch away at once and
-  the flame dies: it sends back less heat than is conducted into the cold oil below, so
-  the surface falls under its flash point within seconds. Held about five seconds past
-  ignition, the patch it heated is deep enough to keep burning. The fire then creeps out
-  over the cold oil, from 15 to 120 g/s per metre of depth in half a minute. Cooking oil
-  is known for this: it will not stay lit from a match.
+Open [test/gas.html](test/gas.html) in a WebGL2 browser to test a sealed chamber
+with a moving obstacle, a heavy vapour layer at the floor, both graphics modes
+and feedback. In Chromium with SwiftShader the relative fuel mass error was
+below 10⁻⁶ after 360 substeps. The closed test isolates transport. Opening the top,
+injecting fuel, condensation and reactions change the inventory in a live scene.
 
-**What it does not do:**
+Open [the calibration run](test/gas.html?calibrate) to include an eight-second
+line fire with a fixed feed of 8 g/s per metre over 25 cm. The test averages
+seconds 2–8, after ignition. Results vary with the GPU and turbulent flow.
 
-- **It is two-dimensional.** The fire is a slice of a fire that runs on through the depth
-  of the tank: a line fire. For the same heat per metre such fires are taller than round
-  ones, around 0.035·Q′^(2/3) m for Q′ in kW/m. A burning vat 1.2 m wide would stand
-  higher than the 4.5 m tank.
-- **Mass is not exact.** The gas grid is collocated, and its pressure solve does not hold
-  mass exactly where gas expands hard. Next to a burning surface part of the vapour is
-  lost before it can burn: the heat released in the flame comes to a quarter to a third
-  of what the vapour carries. Heavy oil smoke flowing over a wall gains some. A staggered
-  (MAC) grid is the fix.
-- **Some constants are fitted.** Soot formation, fuel cracking and the mixing below the
-  grid are models with fitted constants. They are listed at the top of `gas.js`.
+| Quantity | Chromium, SwiftShader | Reference |
+|---|---:|---:|
+| Chemical power per metre | 266 kW/m | 296 kW/m available |
+| Net radiative loss / chemical power | 36.4% | 30–40% target |
+| Net soot / fuel supplied | 0.063 kg/kg | about 0.072 kg/kg |
+| Mean luminous height | 1.24 m | 1.45 m |
+
+Adding the chemical energy in unburnt fuel and soot to the heat released
+accounts for 99.72% of the feed energy in this run. The calculation includes
+both the change in stored mass and what passed through the open top.
+
+Height uses the highest sooty cell above 800 K as a visible-tip proxy. The
+[line-fire correlation](https://researchers-admin.westernsydney.edu.au/ws/portalfiles/portal/94865417/uws_58465.pdf#page=36)
+gives 0.035 Q′^(2/3) metres for Q′ in kW/m. The Fryer opening is 45 cm wide
+to leave headroom for a line flame. Larger user-built fires can reach the top.
+The soot comparison uses the mean specific extinction area and mass extinction
+coefficient for corn oil in [NIST TN 2133](https://doi.org/10.6028/NIST.TN.2133)
+(0.63 m²/g divided by 8.7 m²/g). The experiments used round pans and a different
+oil. These are scale checks for the fitted mixing, drag, radiation and soot
+parameters. This 2D model is intended for visual simulation.
+
+Both graphics modes filter gas samples with their obstacle coverage and compress
+the luminous range of hot soot. Pretty clips the gas against the smooth liquid
+field and suppresses heat shimmer near obstacles. Simple uses the particle
+coverage on the gas grid and maps the flame directly to screen colours.
 
 ## The render
 
-There are two graphics modes. **Simple** is on by default and is meant for weak graphics
-cards: a plain background, walls from the SDF and coloured circles for the particles. It
-has no float buffers, no blur, no water optics, no foam and no post-processing — what is
-left on screen is only the state of the physics solver. **Pretty** mode switches on the
-full pipeline below; switching happens on the fly and does not recreate the physics.
+**Simple** is the default for weaker graphics cards. It draws a plain background,
+walls from the SDF and coloured circles for the particles. It skips liquid optics,
+foam and bloom. **Pretty** switches on the full pipeline below. You can switch
+modes without restarting the simulation.
 
 The particles are not drawn as circles. The passes:
 
@@ -511,7 +518,7 @@ the sliders on the fly.
 ## Tests
 
 ```bash
-node test/test.js       # 83 checks of the physics, the heat and the render
+node test/test.js       # 90 checks of the physics, the heat and the render
 node test/parallel.js   # multi-threading: a bit-for-bit match with a single thread
 node test/bench.js      # a breakdown of the step by parts
 ```
@@ -519,7 +526,7 @@ node test/bench.js      # a breakdown of the step by parts
 The number of steps and the density in the multi-threaded test are set by environment
 variables: `STEPS=500 DP=0.026 node test/parallel.js`.
 
-83 checks without a browser: normalisation of the kernels, the boundary integral, the
+90 checks without a browser: normalisation of the kernels, the boundary integral, the
 measured ρ₀, stratification of the liquids (oil floats up, mercury sinks, beer and water
 do not separate, three layers settle by density),
 the SDF and the normals, hydrostatics (water at rest neither flows nor compresses with

@@ -142,8 +142,9 @@
    * mass (kg/mol) and emis the emissivity of the surface.
    *
    * Olive oil does not boil: from about 400 °C it decomposes, and its vapour is the
-   * products. So Tb = 673 K stands for that, and Lv = 0.30 MJ/kg — the same heat hv
-   * stands for — is what it takes to turn it into vapour. A burning pool pays that, and
+   * products. Tb = 673 K stands for that and Lv is the energy cost per kg.
+   * The vapour is a 100 g/mol surrogate. Its effective pressure curve is fitted
+   * separately from the decomposition energy. A burning pool pays that energy, and
    * also the 0.75 MJ/kg it takes to warm the oil from the room to Tb, which the profile
    * under the surface accounts for by itself; ~1 MJ/kg in all, which under the 30-40
    * kW/m² a large flame gives back is the ~35 g/m²·s measured for edible and heavy oils.
@@ -169,7 +170,7 @@
       absorb: [0.30, 0.16, 2.40], scatter: [0.10, 0.09, 0.025],
       ior: 1.47, metal: 0, rough: 0.0,
       foamColor: [0.90, 0.86, 0.62],
-      thermal: { k: 0.17, c: 1970, Tb: 673, Lv: 0.30e6, hv: 31700, M: 0.885, emis: 0.95,
+      thermal: { k: 0.17, c: 1970, Tb: 673, Lv: 0.30e6, hv: 17800, M: 0.100, emis: 0.95,
                  fuel: true }
     },
     {

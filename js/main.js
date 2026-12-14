@@ -8,7 +8,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '11';        // busts the worker cache on edits
+  var APP_VERSION = '12';        // busts the worker cache on edits
   var CW = 1280, CH = 720;
   var WORLD_W = 8.0, WORLD_H = 4.5;
   var PX_PER_M = CW / WORLD_W;
@@ -225,8 +225,8 @@
 
     // The fryer: a steel vat of oil left on the heat
     fryer: function (s) {
-      s.paintRect(3.25, 3.80, 3.40, 4.5, 1);
-      s.paintRect(4.60, 3.80, 4.75, 4.5, 1);
+      s.paintRect(3.65, 4.00, 3.775, 4.5, 1);
+      s.paintRect(4.225, 4.00, 4.35, 4.5, 1);
     }
   };
 
@@ -242,14 +242,13 @@
     if (withWater) {
       if (name === 'dam') app.fluid.fillRect(0.2, 1.35, 2.95, 4.4, 0.02);
       else if (name === 'fryer') {
-        /*
-         * At 360 °C the oil is past its smoke point and short of the ~400 °C where it
-         * lights by itself: a flame at the surface sets the vat going. Cold, the same
-         * oil needs ten seconds of torch, and more before the patch it heated holds a
-         * flame on its own.
-         */
-        app.fluid.fillRect(3.4, 4.0, 4.6, 4.45, 0.02, 1);
+        // A 45 cm line fire leaves room for the plume above the hot oil.
+        app.emitter.on = false;
+        if (app.gas) setTool('fire');
+        syncUI();
+        app.fluid.fillRect(3.775, 4.08, 4.225, 4.44, 0.02, 1);
         app.fluid.setTemp(0, 633);
+        app.fire.heater = { left: 3.775, right: 4.225, bottom: 4.425, T: 653, conductance: 1200 };
       }
       else app.fluid.fillRect(0.3, 3.3, WORLD_W - 0.3, 4.4, 0.02);
     }
@@ -275,7 +274,7 @@
     canvas.setPointerCapture(e.pointerId);
     var w = toWorld(e);
     mouse.x = mouse.px = w.x; mouse.y = mouse.py = w.y;
-    mouse.down = true; mouse.button = e.button; mouse.moved = true;
+    mouse.down = true; mouse.inside = true; mouse.button = e.button; mouse.moved = true;
     if (app.tool === 'tap') { app.emitter.x = w.x; app.emitter.y = w.y; }
     else if (app.tool === 'water' && e.button === 0)
       pendingPour = { x: w.x, y: w.y, r: app.brush / PX_PER_M, mat: app.material };
@@ -677,6 +676,15 @@
 
   function drawCursor() {
     curCtx.clearRect(0, 0, CW, CH);
+    var heater = app.fire && app.fire.heater;
+    if (heater) {
+      curCtx.save();
+      curCtx.shadowColor = '#ff5921'; curCtx.shadowBlur = 9;
+      curCtx.fillStyle = '#ff9340';
+      curCtx.fillRect(heater.left * PX_PER_M, heater.bottom * PX_PER_M + 3,
+                      (heater.right - heater.left) * PX_PER_M, 3);
+      curCtx.restore();
+    }
     if (!mouse.inside) return;
     var x = mouse.x * PX_PER_M, y = mouse.y * PX_PER_M;
     curCtx.save();
@@ -686,8 +694,26 @@
       curCtx.lineWidth = 2;
       curCtx.beginPath(); curCtx.moveTo(x - 4, y - 40); curCtx.lineTo(x - 4, y - 6);
       curCtx.lineTo(x + 4, y - 6); curCtx.lineTo(x + 4, y - 40); curCtx.stroke();
-      curCtx.setLineDash([3, 3]);
-      curCtx.beginPath(); curCtx.arc(x, y, 5, 0, 6.284); curCtx.stroke();
+      if (app.gas && app.gas.torch.on) {
+        curCtx.fillStyle = '#a2ecff';
+        curCtx.fillRect(x-4, y-6, 8, 5);
+      } else {
+        curCtx.setLineDash([3, 3]);
+        curCtx.strokeStyle = '#5ab8ff';
+        curCtx.beginPath(); curCtx.moveTo(x-7, y); curCtx.lineTo(x, y+39);
+        curCtx.lineTo(x+7, y); curCtx.stroke();
+      }
+      var T = app.fire.temperatureAt(mouse.x, mouse.y);
+      if (T !== null) {
+        var left = x + 140 < CW ? x + 54 : x - 134;
+        var top = Math.min(CH-32, Math.max(4, y-22));
+        curCtx.fillStyle = 'rgba(9,16,27,0.92)';
+        curCtx.fillRect(left, top, 80, 28);
+        curCtx.fillStyle = T >= 588 ? '#ffb759' : '#f6f9ff';
+        curCtx.font = 'bold 16px system-ui';
+        curCtx.textAlign = 'center';
+        curCtx.fillText(Math.round(T - 273.15) + ' °C', left+40, top+20);
+      }
     } else if (app.tool === 'tap') {
       curCtx.strokeStyle = 'rgba(120,200,255,0.9)';
       curCtx.lineWidth = 2;
@@ -892,9 +918,8 @@
         ? ' · gpu ' + app.renderer.timer.total.toFixed(1) + ' ms' : '') +
       ' · ' + (app.threads > 1 ? app.threads + ' threads' : '1 thread') +
       (app.graphics === 'simple' ? ' · simple' : ' · pretty');
-    if (app.fire && app.gas && app.gas.active && app.fire.vapour > 1e-5)
-      // what a calorimeter would call it: the mass the pool loses, times 37 MJ/kg
-      s += ' · fire ' + (app.fire.vapour * 37e3).toFixed(0) + ' kW/m';
+    if (app.gas && app.gas.active && app.gas.power >= 0.5)
+      s += ' · fire ' + app.gas.power.toFixed(0) + ' kW/m';
     if (app.speed !== 1) s += ' · speed ×' + app.speed.toFixed(2);
     if (app.throttled) s += ' · the tap is paused (load)';
     else if (app.fluid.n >= app.maxLive) s += ' · limit ' + app.maxLive;

@@ -1,22 +1,10 @@
 /*
  * gas.js — the air above the liquid, on the GPU: where the vapour burns.
  *
- * The air is an incompressible flow on a 2.5 cm grid laid over the wall field, cell for
- * cell, with the top of the tank open. Every frame it is stepped like this:
- *
- *   obstacles   the walls (from the distance field) and the liquid (its particles
- *               splatted onto the grid, with their velocity: moving liquid pushes air);
- *   velocity    advected semi-Lagrangian; buoyancy from the density against the room's
- *               air — heat and steam make gas light, fuel vapour heavy — which is what
- *               drives a fire; vorticity confinement, which gives back the eddies the
- *               coarse grid smears out; the torch jet;
- *   pressure    the projection, with a source: gas that is heated expands, so the
- *               divergence is not zero but (1/T)·DT/Dt;
- *   scalars     in what is conserved — the density and the masses of fuel vapour,
- *               oxygen, soot and water vapour — advected with MacCormack (second order,
- *               falling back to the plain step where it would overshoot); the mixing of
- *               the eddies below the grid; the vapour the liquid gives off (fire.js);
- *               and the chemistry:
+ * A staggered grid with an open top. The liquid and walls prescribe velocities
+ * at solid faces. Semi-Lagrangian velocity advection, buoyancy and confinement
+ * precede a pressure projection with thermal expansion. A finite-volume pass
+ * then transports mass, species and sensible heat before sources and reactions.
  *
  *     combustion   mixing-limited: the fuel and oxygen in a cell burn at the rate eddies
  *                  bring them together, gated by temperature — cold vapour does not burn
@@ -40,12 +28,12 @@
  * flame does in that time.
  */
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./render.js'));
-  else root.WaterGas = factory(root.WaterRender);
-}(typeof self !== 'undefined' ? self : this, function (WR) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./render.js'), require('./solver.js'));
+  else root.WaterGas = factory(root.WaterRender, root.WaterSolver);
+}(typeof self !== 'undefined' ? self : this, function (WR, WS) {
   'use strict';
 
-  var U = WR.util;
+  var U = WR.util, oil = WS.MATERIALS[1].thermal;
   var SRC = 6;      // floats per source from fire.js: x, y, fuel kg, steam kg, E kJ/K, E·Ts
   var T0 = 293.15;
   var SIGMA = 5.670374e-8;
@@ -55,30 +43,29 @@
     HC: 37e6,          // J per kg of fuel burnt
     S_O2: 2.9,         // kg of oxygen per kg of fuel (C57H104O6 + 80 O2)
     CP: 1300,          // J/kg·K of hot combustion gas
-    Y_SOOT: 0.08,      // of the fuel burnt, this much forms soot in the flame
+    Y_SOOT: 0.066,     // initial soot yield, before cracking and oxidation
+    SOOT_RAD: 0.20,    // effective emitting fraction of unresolved soot
     K_OX: 15,          // 1/s, soot burnout in hot air
     KGAS: 0.4,         // 1/m, Planck-mean absorption of CO2 + H2O at flame temperatures
     KFUEL: 3.0,        // 1/m per atm of fuel vapour: its C–H band at 3.4 µm, heptane-like
     IGN0: 900, IGN1: 1200,   // K, the reaction switches on across this range
     T_CRIT: 1350,            // K, the critical flame temperature: leaner does not burn
     // fuel cracking into soot where it is hot and short of air: k = A·exp(−E/T), 1/s;
-    // one per second at 1600 K, five at 1800, nothing below ~1300
-    K_PYR: 3.3e6, E_PYR: 24000,
+    // about 0.3 per second at 1600 K before the oxygen gate
+    K_PYR: 1.0e6, E_PYR: 24000,
     // 1/s and ×|vorticity|: how fast eddies below the grid mix fuel and air — for 2.5 cm
     // cells and the 0.3-1 m/s they stir at, 15-40 per second
     MIX0: 30, MIX1: 0.5,
-    // m²/s: the eddies below the grid also carry fuel and air between cells; a
-    // metre-sized fire stirs at 0.01-0.05. In hot gas only: cold air is near still.
-    DIFF_T: 0.012,
+    // Residual hot-gas mixing in m²/s, on top of upwind numerical diffusion.
+    DIFF_T: 0.0022,
     EPS: 6,            // vorticity confinement, 1/s
     /*
      * A 2D flow cannot do what turbulence does in 3D: break eddies up and burn their
      * energy off. Its energy climbs to the largest scale instead, and without a sink a
-     * torch spun the whole tank up to 20 m/s in ten seconds. This drag is that sink, the
-     * one fitted number here: at 0.7/s the plume over a 155 kW/m torch rises at 2-4 m/s,
-     * where line-plume theory, 1.66·(g·Q/(ρ·cp·T0))^(1/3), puts it at 2.7.
+     * torch spun the whole tank up to 20 m/s in ten seconds. Linear drag supplies
+     * that sink. Check the resulting plume with test/gas.html?calibrate.
      */
-    DRAG: 0.7,
+    DRAG: 0.36,
     JET_T: 2000, JET_YO: 0.05, JET_V: 12, JET_R: 0.06  // the torch: a propane flame
   };
 
@@ -104,7 +91,7 @@
    * such a surrogate). Counted as air, a cell rich in it lost most of its fuel; counted
    * as whole oil molecules (0.885), a single cell of it lay on the pool like a liquid.
    */
-  const float MF = 0.1;
+  const float MF = ${f(oil.M)};
   float rhoOf(float T, float yf, float yw){
     return 12187.0 / (T * (yf / MF + yw / 0.018 + max(1.0 - yf - yw, 0.0) / 0.029));
   }
@@ -118,7 +105,7 @@
    */
   float kapOf(float T, float rho, vec4 s, float yw){
     float nf = s.y / MF, n = nf + yw / 0.018 + max(1.0 - s.y - yw, 0.0) / 0.029;
-    return 1862.0 * (rho * s.w / 1800.0) * T
+    return ${f(C.SOOT_RAD)} * 1862.0 * (rho * s.w / 1800.0) * T
          + ${f(C.KGAS)} * clamp(1.0 - s.z / YO2 - s.y, 0.0, 1.0)
          + ${f(C.KFUEL)} * nf / n;
   }
@@ -177,180 +164,162 @@
     else o = vec4(v, liq, liq);
   }`;
 
-  /*
-   * The vorticity, where it means something: in a cell whose four neighbours are all gas.
-   * Next to a wall or the liquid the cell inside holds the obstacle's own velocity, and
-   * the jump to it reads as a sheet of vorticity that confinement would then spin up —
-   * a loop that pumped the air near the walls to 10 m/s with nothing burning. (w, valid)
-   */
-  var FS_CURL = HEAD + `
+  // MAC: a texel holds the velocities on the left and top faces of a cell.
+  // The missing right and bottom faces of the domain are stationary walls.
+  var MAC = `
   uniform sampler2D uU, uObs;
-  out vec4 o;
-  bool gas(ivec2 c){
-    return c.x >= 0 && c.y >= 1 && c.x < uN.x && c.y < uN.y && texelFetch(uObs, c, 0).z < 0.5;
+  const ivec2 X = ivec2(1,0), Y = ivec2(0,1);
+  vec4 obstacle(ivec2 c){
+    if (c.x < 0 || c.x >= uN.x || c.y >= uN.y) return vec4(0,0,1,0);
+    if (c.y < 0) return vec4(0);
+    return texelFetch(uObs, c, 0);
   }
-  vec2 Uf(ivec2 c){ return texelFetch(uU, c, 0).xy; }
+  vec2 face(ivec2 c){
+    return texelFetch(uU, clamp(c, ivec2(0), uN-1), 0).xy;
+  }
+  vec2 opposite(ivec2 c){
+    return vec2(c.x+1 < uN.x ? face(c+X).x : 0.0, c.y+1 < uN.y ? face(c+Y).y : 0.0);
+  }
+  vec2 center(ivec2 c){ return 0.5 * (face(c) + opposite(c)); }
+  `;
+
+  var FS_CURL = HEAD + MAC + `
+  out vec4 o;
   void main(){
     ivec2 c = ivec2(gl_FragCoord.xy);
-    if (!(gas(c) && gas(c + ivec2(1,0)) && gas(c - ivec2(1,0)) &&
-          gas(c + ivec2(0,1)) && gas(c - ivec2(0,1)))) { o = vec4(0.0); return; }
-    float w = (Uf(c + ivec2(1,0)).y - Uf(c - ivec2(1,0)).y
-             - Uf(c + ivec2(0,1)).x + Uf(c - ivec2(0,1)).x) * 0.5 / uDx;
-    o = vec4(w, 1.0, 0.0, 0.0);
+    // Confinement must not amplify the discontinuity at a solid boundary.
+    if (c.y == 0 || obstacle(c).z + obstacle(c-X).z + obstacle(c+X).z
+                  + obstacle(c-Y).z + obstacle(c+Y).z > 0.5) { o = vec4(0); return; }
+    float w = (center(c+X).y - center(c-X).y - center(c+Y).x + center(c-Y).x) * 0.5 / uDx;
+    o = vec4(w, 1, 0, 0);
   }`;
 
-  var VEL_COMMON = `
-  uniform sampler2D uU;
-  vec2 Uc(ivec2 c){ c.y = max(c.y, 0); return texelFetch(uU, clamp(c, ivec2(0), uN - 1), 0).xy; }
-  vec2 Ubil(vec2 p){
-    vec2 q = p - 0.5; ivec2 i = ivec2(floor(q)); vec2 t = q - floor(q);
-    return mix(mix(Uc(i), Uc(i + ivec2(1,0)), t.x), mix(Uc(i + ivec2(0,1)), Uc(i + ivec2(1,1)), t.x), t.y);
-  }
-  uniform sampler2D uCurl;
-  vec2 Wc(ivec2 c){ return texelFetch(uCurl, clamp(c, ivec2(0), uN - 1), 0).xy; }`;
-
-  var FS_VEL = HEAD + VEL_COMMON + `
-  uniform sampler2D uS1, uS2, uObs;
-  uniform vec4 uTorch;      // x, y, radius (cells), on
+  var FS_VEL = HEAD + MAC + `
+  uniform sampler2D uS1, uS2, uCurl;
+  uniform vec4 uTorch;
   uniform float uJetV, uEps, uDrag;
   out vec4 o;
-  /*
-   * No flow into a wall or the liquid faster than it moves. On this grid (velocities at
-   * cell centres, a compact Laplacian) the projection only nears that, and a steady push
-   * against the floor — the heavy vapour over a hot pool — leaked through it: the whole
-   * room drifted down at 7 cm/s and the vapour went into the pool.
-   */
-  vec4 obsN(ivec2 n){
-    if (n.y < 0) return vec4(0.0);                                       // the open top
-    if (n.x < 0 || n.x >= uN.x || n.y >= uN.y) return vec4(0.0, 0.0, 1.0, 0.0);
-    return texelFetch(uObs, n, 0);
+  vec2 curl(ivec2 c){ return texelFetch(uCurl, clamp(c, ivec2(0), uN-1), 0).xy; }
+  vec2 bil(vec2 p){
+    ivec2 i = ivec2(floor(p)); vec2 t = fract(p);
+    return mix(mix(face(i), face(i+X), t.x), mix(face(i+Y), face(i+X+Y), t.x), t.y);
   }
-  vec2 noPen(ivec2 c, vec2 u){
-    vec4 r = obsN(c + ivec2(1,0)), l = obsN(c - ivec2(1,0));
-    vec4 b = obsN(c + ivec2(0,1)), t = obsN(c - ivec2(0,1));
-    if (r.z > 0.5) u.x = min(u.x, r.x);
-    if (l.z > 0.5) u.x = max(u.x, l.x);
-    if (b.z > 0.5) u.y = min(u.y, b.y);
-    if (t.z > 0.5) u.y = max(u.y, t.y);
-    return u;
+  float buoyancy(ivec2 c){
+    vec4 s = texelFetch(uS1, c, 0);
+    float r = rhoOf(T0 + s.x, s.y, texelFetch(uS2,c,0).x) / rhoOf(T0,0.0,YHUM);
+    return 9.81 * (r - 1.0) / max(1.0, r);
   }
   void main(){
     ivec2 c = ivec2(gl_FragCoord.xy);
-    vec4 ob = texelFetch(uObs, c, 0);
-    if (ob.z > 0.5) { o = vec4(ob.xy, 0.0, 0.0); return; }
-    vec2 x = vec2(c) + 0.5;
-    vec2 u = Ubil(x - texelFetch(uU, c, 0).xy * (uDt / uDx));
-    /*
-     * Buoyancy, physics y pointing down. The density against the room's air: heat makes
-     * gas light, and so does steam (18 g/mol against 29), while the fuel vapour (100) is
-     * heavy and settles. Light gas rises at g·(1 − ρ/ρ0), heavy sinks at g·(ρ/ρ0 − 1)·ρ0/ρ:
-     * neither can outrun g, which a parcel cannot do in the fluid around it.
-     */
-    vec4 s1 = texelFetch(uS1, c, 0);
-    float yw = texelFetch(uS2, c, 0).x;
-    float R = T0 / (s1.x + T0) * (1.0 + 0.6111 * YHUM) / (1.0 - (1.0 - 0.029 / MF) * s1.y + 0.6111 * yw);
-    vec2 acc = vec2(0.0, -9.81 * (R < 1.0 ? 1.0 - R : (1.0 - R) / R));
-    // vorticity confinement: spin up the eddies the grid smears out, in open gas only
-    vec2 w = Wc(c), wr = Wc(c + ivec2(1,0)), wl = Wc(c - ivec2(1,0));
-    vec2 wb = Wc(c + ivec2(0,1)), wt = Wc(c - ivec2(0,1));
+    vec4 ob = obstacle(c), l = obstacle(c-X), t = obstacle(c-Y);
+    vec2 p = vec2(c), u = face(c);
+    // Backtrace each component from its own face, interpolating the transverse speed.
+    vec2 ux = vec2(u.x, bil(p+vec2(-0.5,0.5)).y);
+    vec2 uy = vec2(bil(p+vec2(0.5,-0.5)).x, u.y);
+    u = vec2(bil(p-ux*(uDt/uDx)).x, bil(p-uy*(uDt/uDx)).y);
+    u.y += 0.5 * uDt * (buoyancy(c) + buoyancy(ivec2(c.x,max(c.y-1,0))));
+    vec2 w = curl(c), wr = curl(c+X), wl = curl(c-X), wb = curl(c+Y), wt = curl(c-Y);
     if (w.y * wr.y * wl.y * wb.y * wt.y > 0.5) {
-      vec2 g = vec2(abs(wr.x) - abs(wl.x), abs(wb.x) - abs(wt.x));
-      float gn = length(g);
-      if (gn > 1e-4) { vec2 n = g / gn; acc += uEps * uDx * w.x * vec2(n.y, -n.x); }
+      vec2 g = vec2(abs(wb.x)-abs(wt.x), abs(wl.x)-abs(wr.x));
+      u += uDt * uEps * uDx * w.x * g / max(length(g), 1e-4);
     }
-    u += acc * uDt;
     u *= exp(-uDrag * uDt);
     if (uTorch.w > 0.5) {
-      float wj = 1.0 - smoothstep(0.6 * uTorch.z, uTorch.z, length(x - uTorch.xy));
-      u = mix(u, vec2(0.0, uJetV), wj);
+      float jet = 1.0 - smoothstep(0.6*uTorch.z, uTorch.z, length(p+vec2(0.5,0)-uTorch.xy));
+      u.y = mix(u.y, uJetV, jet);
     }
-    o = vec4(noPen(c, u), 0.0, 0.0);
+    if (ob.z > 0.5) u = ob.xy;
+    if (l.z > 0.5) u.x = l.x;
+    if (t.z > 0.5) u.y = t.y;
+    o = vec4(u,0,0);
   }`;
 
-  /* velocity next to a cell: walls and liquid move with their own, the open top copies */
-  var DIV_COMMON = `
-  uniform sampler2D uObs;
-  vec2 Uo(ivec2 c){
-    if (c.x < 0 || c.x >= uN.x || c.y >= uN.y) return vec2(0.0);
-    if (c.y < 0) return texelFetch(uU, ivec2(c.x, 0), 0).xy;
-    vec4 ob = texelFetch(uObs, c, 0);
-    return ob.z > 0.5 ? ob.xy : texelFetch(uU, c, 0).xy;
-  }`;
-
-  var FS_DIV = HEAD + `
-  uniform sampler2D uU, uS2;
-  ` + DIV_COMMON + `
+  var FS_DIV = HEAD + MAC + `
+  uniform sampler2D uS1, uS2;
   out vec4 o;
   void main(){
     ivec2 c = ivec2(gl_FragCoord.xy);
-    if (texelFetch(uObs, c, 0).z > 0.5) { o = vec4(0.0, 1.0, 0.0, 0.0); return; }
-    float div = (Uo(c + ivec2(1,0)).x - Uo(c - ivec2(1,0)).x
-               + Uo(c + ivec2(0,1)).y - Uo(c - ivec2(0,1)).y) * 0.5 / uDx;
-    o = vec4(div - texelFetch(uS2, c, 0).z, 0.0, 0.0, 0.0);
+    if (obstacle(c).z > 0.5) { o = vec4(0,1,0,0); return; }
+    vec2 du = opposite(c) - face(c);
+    vec4 s = texelFetch(uS1,c,0), b = texelFetch(uS2,c,0);
+    // Relax the volume error toward atmospheric pressure. Heating, reaction and
+    // injected mass all contribute. Never replace the transported mass by the EOS.
+    float excess = b.w / rhoOf(T0 + s.x, s.y, b.x) - 1.0;
+    float expansion = clamp(excess, -0.75, 1.0) * (1.0-exp(-65.0*uDt)) / uDt;
+    o = vec4((du.x + du.y) / uDx - expansion, 0, 0, 0);
   }`;
 
-  /* p is a velocity potential (m²/s): u −= ∇p. (p, solid) per cell. */
-  var P_COMMON = `
+  // Pressure potential, in m²/s. The top has zero pressure, solids zero normal
+  // gradient. Weighted Jacobi damps the alternating mode even in a sealed cavity.
+  var FS_JAC = HEAD + `
+  uniform sampler2D uP, uDiv;
+  out vec4 o;
+  void main(){
+    ivec2 c = ivec2(gl_FragCoord.xy);
+    vec2 b = texelFetch(uDiv,c,0).xy;
+    if (b.y > 0.5) { o = vec4(0,1,0,0); return; }
+    float p = texelFetch(uP,c,0).x, sum = 0.0;
+    for (int k = 0; k < 4; k++) {
+      ivec2 n = c+N4[k];
+      if (n.y < 0) continue;
+      vec2 nb = texelFetch(uP,clamp(n,ivec2(0),uN-1),0).xy;
+      sum += nb.y > 0.5 ? p : nb.x;
+    }
+    o = vec4(mix(p, 0.25*(sum-b.x*uDx*uDx), 0.8),0,0,0);
+  }`;
+
+  var FS_GRAD = HEAD + MAC + `
   uniform sampler2D uP;
-  float Pn(ivec2 n, float pc){
-    if (n.y < 0) return 0.0;                                   // the open top
-    if (n.x < 0 || n.x >= uN.x || n.y >= uN.y) return pc;     // the edges are walls
-    vec2 q = texelFetch(uP, n, 0).xy;
-    return q.y > 0.5 ? pc : q.x;
-  }`;
-
-  var FS_JAC = HEAD + P_COMMON + `
-  uniform sampler2D uDiv;
   out vec4 o;
   void main(){
     ivec2 c = ivec2(gl_FragCoord.xy);
-    vec2 b = texelFetch(uDiv, c, 0).xy;
-    if (b.y > 0.5) { o = vec4(0.0, 1.0, 0.0, 0.0); return; }
-    float pc = texelFetch(uP, c, 0).x;
-    float s = Pn(c + ivec2(1,0), pc) + Pn(c - ivec2(1,0), pc)
-            + Pn(c + ivec2(0,1), pc) + Pn(c - ivec2(0,1), pc);
-    o = vec4((s - b.x * uDx * uDx) * 0.25, 0.0, 0.0, 0.0);
+    vec2 u = face(c);
+    if (obstacle(c).z < 0.5) {
+      float p = texelFetch(uP,c,0).x;
+      if (obstacle(c-X).z < 0.5) u.x -= (p - texelFetch(uP,c-X,0).x) / uDx;
+      if (obstacle(c-Y).z < 0.5) u.y -= (p - (c.y == 0 ? 0.0 : texelFetch(uP,c-Y,0).x)) / uDx;
+    }
+    o = vec4(u,0,0);
   }`;
 
-  var FS_GRAD = HEAD + P_COMMON + `
-  uniform sampler2D uU, uObs;
+  // Outgoing mass per unit cell volume, ordered like N4. Compute it once so
+  // both sides of each face use exactly the same flux, even at high Courant
+  // numbers in the jet. Turbulent diffusion exchanges equal masses both ways.
+  var FS_FLUX = HEAD + MAC + `
+  uniform sampler2D uS1, uS2;
+  uniform bool uFirst;
   out vec4 o;
-  /*
-   * No flow into a wall or the liquid faster than it moves. On this grid (velocities at
-   * cell centres, a compact Laplacian) the projection only nears that, and a steady push
-   * against the floor — the heavy vapour over a hot pool — leaked through it: the whole
-   * room drifted down at 7 cm/s and the vapour went into the pool.
-   */
-  vec4 obsN(ivec2 n){
-    if (n.y < 0) return vec4(0.0);                                       // the open top
-    if (n.x < 0 || n.x >= uN.x || n.y >= uN.y) return vec4(0.0, 0.0, 1.0, 0.0);
-    return texelFetch(uObs, n, 0);
-  }
-  vec2 noPen(ivec2 c, vec2 u){
-    vec4 r = obsN(c + ivec2(1,0)), l = obsN(c - ivec2(1,0));
-    vec4 b = obsN(c + ivec2(0,1)), t = obsN(c - ivec2(0,1));
-    if (r.z > 0.5) u.x = min(u.x, r.x);
-    if (l.z > 0.5) u.x = max(u.x, l.x);
-    if (b.z > 0.5) u.y = min(u.y, b.y);
-    if (t.z > 0.5) u.y = max(u.y, t.y);
-    return u;
-  }
   void main(){
     ivec2 c = ivec2(gl_FragCoord.xy);
-    vec4 ob = texelFetch(uObs, c, 0);
-    if (ob.z > 0.5) { o = vec4(ob.xy, 0.0, 0.0); return; }
-    float pc = texelFetch(uP, c, 0).x;
-    vec2 g = vec2(Pn(c + ivec2(1,0), pc) - Pn(c - ivec2(1,0), pc),
-                  Pn(c + ivec2(0,1), pc) - Pn(c - ivec2(0,1), pc)) * 0.5 / uDx;
-    o = vec4(noPen(c, texelFetch(uU, c, 0).xy - g), 0.0, 0.0);
+    float rho = texelFetch(uS2,c,0).w;
+    vec4 openFaces = vec4(0);
+    for (int k=0; k<4; k++) openFaces[k] = 1.0 - obstacle(c+N4[k]).z;
+    if (obstacle(c).z > 0.5) {
+      // A moving obstacle displaces the gas it covers. Keep trapped pockets
+      // until there is an open neighbour. Initially solids contain no air.
+      o = uFirst ? vec4(0) : rho * openFaces / max(dot(openFaces,vec4(1)),1.0);
+      return;
+    }
+    vec2 a = face(c), b = opposite(c);
+    vec4 adv = max(vec4(b.x,-a.x,b.y,-a.y),vec4(0)) * (uDt/uDx) * openFaces;
+    float th = texelFetch(uS1,c,0).x;
+    vec4 diff = vec4(0);
+    float kd = min(0.12, ${f(C.DIFF_T)} * uDt/(uDx*uDx));
+    for (int k=0; k<4; k++) {
+      ivec2 n = c+N4[k];
+      if (openFaces[k] < 0.5 || n.y < 0) continue;
+      float hot = T0 + max(th, texelFetch(uS1,n,0).x);
+      diff[k] = kd * smoothstep(450.0,1100.0,hot) * min(rho,texelFetch(uS2,n,0).w);
+    }
+    float room = max(0.0, 0.94*rho - dot(diff,vec4(1)));
+    o = diff + adv * min(rho, room/max(dot(adv,vec4(1)),1e-8));
   }`;
 
-  /*
-   * S1 = (T − T0, fuel, oxygen, soot), mass fractions; S2 = (water vapour, heat release
-   * W/m³, dilatation 1/s, —).
-   */
-  var FS_SCAL = HEAD + VEL_COMMON + `
-  uniform sampler2D uS1, uS2, uObs, uSrc, uFB;
+  // S1 = (T-T0, fuel, oxygen, soot), S2 = (steam, heat release W/m³,
+  // net radiation W/m³, density kg/m³). Species are stored as mass fractions.
+  var FS_SCAL = HEAD + MAC + `
+  uniform sampler2D uS1, uS2, uSrc, uFB, uFlux, uCurl;
+  uniform bool uFirst;
   uniform vec4 uTorch;
   uniform float uSrcK, uJetV;
   /* The radiation arriving from everywhere, above the room's, W/m²: G = 2·L0 = 4·q_iso
@@ -369,211 +338,75 @@
   layout(location = 1) out vec4 o2;
   const vec4 AMB1 = vec4(0.0, 0.0, YO2, 0.0);
   const float HC = ${f(C.HC)}, S_O2 = ${f(C.S_O2)}, CP = ${f(C.CP)};
-  const float Y_SOOT = ${f(C.Y_SOOT)}, K_OX = ${f(C.K_OX)}, KGAS = ${f(C.KGAS)};
+  const float Y_SOOT = ${f(C.Y_SOOT)}, K_OX = ${f(C.K_OX)};
   const float IGN0 = ${f(C.IGN0)}, IGN1 = ${f(C.IGN1)}, MIX0 = ${f(C.MIX0)}, MIX1 = ${f(C.MIX1)};
-  const float YCAP = 0.6, DIFF_T = ${f(C.DIFF_T)};
+
   const float T_CRIT = ${f(C.T_CRIT)}, K_PYR = ${f(C.K_PYR)}, E_PYR = ${f(C.E_PYR)};
   const vec4 JET = vec4(${f(C.JET_T - T0)}, 0.0, ${f(C.JET_YO)}, 0.0);
 
-  vec4 S1(ivec2 c){ if (c.y < 0) return AMB1; return texelFetch(uS1, clamp(c, ivec2(0), uN - 1), 0); }
-  float W(ivec2 c){ if (c.y < 0) return YHUM; return texelFetch(uS2, clamp(c, ivec2(0), uN - 1), 0).x; }
-  bool solid(ivec2 c){
-    if (c.y < 0) return false;
-    if (c.x < 0 || c.x >= uN.x || c.y >= uN.y) return true;
-    return texelFetch(uObs, c, 0).z > 0.5;
-  }
-  /*
-   * The gas in a cell as what is conserved: density and the partial densities of fuel,
-   * oxygen and soot, (ρ, ρYf, ρYo, ρYs), and of water vapour, ρYw. Advected in these
-   * and turned back, the temperature comes out of the moles in the cell — it is what
-   * the volume holds at one atmosphere.
-   */
-  vec4 toQ(vec4 s, float yw, out float qw){
-    float r = rhoOf(s.x + T0, s.y, yw);
-    qw = r * yw;
-    return r * vec4(1.0, s.yzw);
-  }
-  vec4 fromQ(vec4 q, float qw, out float yw){
-    float r = max(q.x, 1e-6);
-    yw = qw / r;
-    float n = q.y / MF + qw / 0.018 + max(q.x - q.y - qw, 0.0) / 0.029;   // ∝ moles
-    return vec4(12187.0 / max(n, 1e-6) - T0, q.yzw / r);
-  }
-
-  /* what the liquid gave a gas cell, with its share of sources that landed in the
-     liquid beside it */
-  vec4 gathered(ivec2 p){
-    vec4 sm = texelFetch(uSrc, p, 0);
-    for (int k = 0; k < 4; k++) {
-      ivec2 nb = p + N4[k];
-      if (nb.y < 0 || nb.x < 0 || nb.x >= uN.x || nb.y >= uN.y || !solid(nb)) continue;
-      vec4 mn = texelFetch(uSrc, nb, 0);
-      if (mn == vec4(0.0)) continue;
-      float g = 0.0;
-      for (int l = 0; l < 4; l++) if (!solid(nb + N4[l])) g += 1.0;
-      sm += mn / max(g, 1.0);
-    }
-    return sm;
-  }
-  /* of m kg/m³ of fuel, what a cell at yf (density r) cannot take below YCAP */
-  float spill(float m, float yf, float r){
-    float room = max(YCAP - yf, 0.0) / (1.0 - YCAP) * r;
-    return max(m - room, 0.0);
-  }
-
   void main(){
     ivec2 c = ivec2(gl_FragCoord.xy);
-    if (solid(c)) {
-      // Inside a wall or the liquid: hold the average of the gas around it, so that
-      // sampling next to a surface does not drag in what was here before.
-      vec4 s = vec4(0.0); float w = 0.0, n = 0.0;
-      for (int k = 0; k < 4; k++) {
-        ivec2 q = c + N4[k];
-        if (!solid(q)) { s += S1(q); w += W(q); n += 1.0; }
-      }
-      o1 = n > 0.0 ? s / n : AMB1;
-      o2 = vec4(n > 0.0 ? w / n : YHUM, 0.0, 0.0, 0.0);
-      return;
-    }
-
-    /*
-     * ---- MacCormack advection, S1 and the water vapour together ----
-     * In what is conserved (toQ). Interpolating between cells mixes their gas, and gas
-     * mixes by mass: oil vapour (37 kg/m³ cold) beside air (1.2) makes a mixture that is
-     * nearly all vapour by mass, and hot gas beside cold a mixture near the cold, which
-     * holds more of it — 300 K and 1500 K in equal volumes give 500 K, not 900. Done in
-     * mass fractions and temperature, mixing made heat and lost most of the vapour put
-     * into still air, and the correction, sharpening temperature, made mass.
-     */
     vec2 x = vec2(c) + 0.5;
-    vec2 u = texelFetch(uU, c, 0).xy * (uDt / uDx);
-    vec2 q = x - u - 0.5; ivec2 i = ivec2(floor(q)); vec2 t = q - floor(q);
-    ivec2 i0 = i; vec2 t0 = t;
-    float wa, wb, wc, wd;
-    vec4 a = toQ(S1(i), W(i), wa), b = toQ(S1(i + ivec2(1,0)), W(i + ivec2(1,0)), wb);
-    vec4 cc = toQ(S1(i + ivec2(0,1)), W(i + ivec2(0,1)), wc), d = toQ(S1(i + ivec2(1,1)), W(i + ivec2(1,1)), wd);
-    vec4 fwd = mix(mix(a, b, t.x), mix(cc, d, t.x), t.y);
-    float wf = mix(mix(wa, wb, t.x), mix(wc, wd, t.x), t.y);
-    vec4 lo = min(min(a, b), min(cc, d)), hi = max(max(a, b), max(cc, d));
-    float wlo = min(min(wa, wb), min(wc, wd)), whi = max(max(wa, wb), max(wc, wd));
-    // carry the forward result back again; half the round-trip error is the correction
-    vec2 y = x + u;
-    q = y - Ubil(y) * (uDt / uDx) - 0.5; i = ivec2(floor(q)); t = q - floor(q);
-    float w0, w1, w2, w3, wme;
-    vec4 b0 = toQ(S1(i), W(i), w0), b1 = toQ(S1(i + ivec2(1,0)), W(i + ivec2(1,0)), w1);
-    vec4 b2 = toQ(S1(i + ivec2(0,1)), W(i + ivec2(0,1)), w2), b3 = toQ(S1(i + ivec2(1,1)), W(i + ivec2(1,1)), w3);
-    vec4 back = mix(mix(b0, b1, t.x), mix(b2, b3, t.x), t.y);
-    float wback = mix(mix(w0, w1, t.x), mix(w2, w3, t.x), t.y);
-    vec4 me = toQ(S1(c), W(c), wme);
-    // Against a wall or the liquid the cells there hold only a copy of the gas beside
-    // them, and the correction, fed with it, made mass: there the plain step is used.
-    bool wall = solid(i0) || solid(i0 + ivec2(1,0)) || solid(i0 + ivec2(0,1)) ||
-                solid(i0 + ivec2(1,1)) || solid(i) || solid(i + ivec2(1,0)) ||
-                solid(i + ivec2(0,1)) || solid(i + ivec2(1,1));
-    float k2 = wall ? 0.0 : 0.5;
-    vec4 Qm = clamp(fwd + k2 * (me - back), lo, hi);
-    float Qwm = clamp(wf + k2 * (wme - wback), wlo, whi);
-    /*
-     * The clamp bounds each conserved part, not their ratios: a density from one corner
-     * and a fuel mass from another gave mass fractions of 2 in a plume. Where the result
-     * leaves the corners' range of mass fractions the plain step stands: its fractions
-     * are a mass-weighted mean of theirs, so it cannot.
-     */
-    vec4 ya = vec4(a.yzw, wa) / a.x, yb = vec4(b.yzw, wb) / b.x;
-    vec4 yc = vec4(cc.yzw, wc) / cc.x, yd = vec4(d.yzw, wd) / d.x;
-    vec4 ym = vec4(Qm.yzw, Qwm) / max(Qm.x, 1e-6);
-    if (any(lessThan(ym, min(min(ya, yb), min(yc, yd)) - 1e-4)) ||
-        any(greaterThan(ym, max(max(ya, yb), max(yc, yd)) + 1e-4))) { Qm = fwd; Qwm = wf; }
-    float yw;
-    vec4 s = fromQ(Qm, Qwm, yw);
-    /*
-     * Mixing below the grid: in hot gas the eddies smaller than a cell carry fuel and
-     * air across the flame sheet, ρ·D_t·∇Y through each face. Without it the sheet was
-     * one cell thick and vapour slipped through it into the cold air, where it fogged.
-     * Fuel and oxygen only: the heat a flame cell would lose to the cold cells beside it
-     * the same way quenched the sheet faster than it burnt. Against the cell as it was
-     * just carried to: against what it held before, it took the same fuel twice — once
-     * carried in, once mixed in — and came to mass fractions of 4.
-     */
-    float rc = rhoOf(s.x + T0, s.y, yw), Th = s.x + T0;
-    vec2 dY = vec2(0.0);
-    for (int k = 0; k < 4; k++) {
-      ivec2 nq = c + N4[k];
-      if (solid(nq)) continue;
-      vec4 sn = S1(nq);
-      dY += min(rhoOf(sn.x + T0, sn.y, W(nq)), rc) / rc * (sn.yz - s.yz);
-      Th = max(Th, sn.x + T0);
+    bool solid = obstacle(c).z > 0.5;
+    vec4 old = texelFetch(uS1,c,0), b = texelFetch(uS2,c,0);
+    float rho = (solid && uFirst) ? 0.0 : max(b.w - dot(texelFetch(uFlux,c,0),vec4(1)),0.0);
+    vec4 q = rho * old;
+    float qw = rho * b.x;
+    float hottest = T0;
+    if (!solid) {
+      for (int k=0; k<4; k++) {
+        ivec2 n = c+N4[k];
+        if (n.x < 0 || n.x >= uN.x || n.y >= uN.y) continue;
+        if (n.y < 0) {
+          float air = max(face(c).y,0.0) * uDt/uDx * rhoOf(T0,0.0,YHUM);
+          rho += air; q += air * AMB1; qw += air * YHUM;
+          continue;
+        }
+        float m = texelFetch(uFlux,n,0)[k^1];
+        vec4 sn = texelFetch(uS1,n,0);
+        rho += m; q += m * sn; qw += m * texelFetch(uS2,n,0).x;
+        if (obstacle(n).z < 0.5) hottest = max(hottest,T0+sn.x);
+      }
     }
-    // at most a fifth from each side: a weighted mean, never past what is around it
-    float kd = min(DIFF_T * smoothstep(600.0, 1300.0, Th) * uDt / (uDx * uDx), 0.2);
-    s.yz = max(s.yz + kd * dY, 0.0);
-    // the torch's premixed flame: carried, and gone in ~15 ms (its blue inner cone)
-    float cone = mix(mix(texelFetch(uS2, clamp(i0, ivec2(0), uN - 1), 0).w,
-                         texelFetch(uS2, clamp(i0 + ivec2(1,0), ivec2(0), uN - 1), 0).w, t0.x),
-                     mix(texelFetch(uS2, clamp(i0 + ivec2(0,1), ivec2(0), uN - 1), 0).w,
-                         texelFetch(uS2, clamp(i0 + ivec2(1,1), ivec2(0), uN - 1), 0).w, t0.x), t0.y);
-    cone *= exp(-uDt / 0.015);
 
-    float T = s.x + T0;
-    float rho = rhoOf(T, s.y, yw);
-    float D = 0.0;
-
-    // ---- the vapour the liquid gives off (kg/m³ this frame) ----
+    // Add each source once, even when it landed on the moving boundary.
+    // Condensation can remove at most the vapour actually in this cell.
     if (uSrcK > 0.0) {
-      vec4 sm = gathered(c) * uSrcK;
-      /*
-       * Over a pool near its boiling point the vapour is pure only in a layer a few
-       * millimetres thick; a 2.5 cm cell holds it mixed with the air the flame draws in.
-       * A cell takes fuel up to YCAP, and what it cannot take rises into the cell above —
-       * without that the cell on the surface filled with pure vapour, which no more
-       * vapour can enrich, and four fifths of what a burning pool gave off was lost.
-       */
-      sm.x -= spill(sm.x, s.y, rho);
-      ivec2 dn = c + ivec2(0, 1);
-      if (dn.y < uN.y && !solid(dn)) {
-        vec4 sd = S1(dn);
-        sm.x += spill(gathered(dn).x * uSrcK, sd.y, rhoOf(sd.x + T0, sd.y, W(dn)));
-      }
-      // what condenses back onto the liquid cannot be more than the cell holds
-      vec2 m = max(sm.xy, -vec2(s.y, yw) * rho);
-      vec2 dy = m / rho;                    // kg per kg of the gas in the cell
-      float k = 1.0 / (1.0 + dy.x + dy.y);
-      s.yzw = vec3(s.y + dy.x, s.z, s.w) * k;
-      yw = (yw + dy.y) * k;
-      // the heat exchanged with the surface, settled implicitly against this cell; gas
-      // it warms expands and gas it cools shrinks, like any other
+      vec4 sm = texelFetch(uSrc,c,0) * uSrcK;
+      vec2 m = max(sm.xy,-vec2(q.y,qw));
+      float dry = max(0.0,rho + min(m.x,0.0) + min(m.y,0.0));
+      float th = q.x / max(rho,1e-10);
+      rho = dry + max(m.x,0.0) + max(m.y,0.0);
+      q.y += m.x; qw += m.y;
       if (sm.z > 0.0) {
-        float E = sm.z * 1000.0, Cv = rhoOf(s.x + T0, s.y, yw) * CP, th1 = s.x;
-        s.x = (Cv * s.x + E * (sm.w / sm.z - T0)) / (Cv + E);
-        D += (s.x - th1) / ((s.x + T0) * uDt);
+        float E = sm.z * 1000.0;
+        th = (dry*CP*th + E*(sm.w/sm.z-T0)) / max(dry*CP+E,1e-10);
       }
-      // the vapour takes room: at the cell's temperature, the fuel weighs MF kg/mol and
-      // water 0.018
-      D += (m.x * T / (101325.0 * MF / 8.314) + m.y * T / (101325.0 * 0.018 / 8.314)) / uDt;
+      q.x = rho * th;
     }
-
-    /*
-     * ---- combustion ----
-     * Two conditions, as fire codes put them. Heat: the cell, or one beside it, must be
-     * hot enough to light the mixture. A flame front is far thinner than a cell, so a
-     * cell touching a burning one holds it — without that, the products rose off a pool
-     * faster than mixing could heat the vapour under them, and every flame lifted off and
-     * died. Cold vapour still needs a flame or the torch to light it. Fuel: what the
-     * cell can burn must be able to keep a flame at T_CRIT; below that the mixture is
-     * too lean — for heavy hydrocarbons that is ~45 g/m³ of vapour, the lower limit.
-     */
-    float wcur = abs(Wc(c).x);
-    float Tn = T;
-    for (int k = 0; k < 4; k++) {
-      ivec2 nq = c + N4[k];
-      if (!solid(nq)) Tn = max(Tn, S1(nq).x + T0);
+    // A jet adds hot products. Overwriting the cell would delete fuel.
+    if (!solid && uTorch.w > 0.5) {
+      float wj = 1.0 - smoothstep(0.6*uTorch.z, uTorch.z, length(x-uTorch.xy));
+      float m = wj * rhoOf(T0+JET.x,0.0,YHUM) * uDt * 0.4*uJetV/(uTorch.z*uDx);
+      rho += m; q += m * JET; qw += m * YHUM;
+      q.x = mix(q.x, rho * JET.x, 1.0-exp(-wj*300.0*uDt));
+      hottest = max(hottest, T0+wj*JET.x);
     }
+    vec4 s = rho > 1e-10 ? q / rho : AMB1;
+    float yw = rho > 1e-10 ? qw / rho : YHUM;
+    if (solid || rho <= 1e-10) {
+      o1 = s; o2 = vec4(yw,0,0,rho); return;
+    }
+    float T = T0+s.x;
+    float wcur = abs(texelFetch(uCurl,c,0).x);
+    float Tn = max(T,hottest);
     float burn = max(0.0, min(s.y, s.z / S_O2));
     float gate = smoothstep(IGN0, IGN1, Tn)
                * smoothstep(T_CRIT - 50.0, T_CRIT + 50.0, T + burn * HC / CP);
     float dyf = burn * (1.0 - exp(-(MIX0 + MIX1 * wcur) * gate * uDt));
-    s.y -= dyf; s.z -= S_O2 * dyf;
-    float dT = dyf * HC / CP;
+    s.y -= dyf; s.z -= (S_O2 - 2.67 * Y_SOOT) * dyf;
+    // Soot retains chemical energy until it oxidises.
+    float dT = dyf * (HC - Y_SOOT * 32.8e6) / CP;
     s.w += Y_SOOT * dyf;
     /*
      * Fuel that the flame heats without air cracks: the big molecules break up and the
@@ -598,26 +431,15 @@
      * went out the moment the torch left it; a thick flame keeps most of its heat.
      */
     T = s.x + T0;
-    rho = rhoOf(T, s.y, yw);
+
     float kap = kapOf(T, rho, s, yw);
     float T2 = T * T;
     float net = kap * (4.0 * SIGMA * (T2 * T2 - T04) - Gex(x));      // W/m³
     float th0 = s.x;
     if (net > 0.0 && s.x > 0.5) s.x *= exp(-net / (rho * CP * s.x) * uDt);
     else if (net < 0.0) s.x += min(-net * uDt / (rho * CP), 50.0);
-    float dTr = s.x - th0;
-
-    // ---- the torch: the products of a propane flame, blown out of the nozzle ----
-    if (uTorch.w > 0.5) {
-      float wj = 1.0 - smoothstep(0.6 * uTorch.z, uTorch.z, length(x - uTorch.xy));
-      s = mix(s, JET, wj);
-      cone = max(cone, wj);
-      D += wj * 0.6 * uJetV / (uTorch.z * uDx);
-    }
-    // gas that is heated expands: div u = (1/T) DT/Dt
-    D += (dT + dTr) / ((s.x + T0) * uDt);
     o1 = s;
-    o2 = vec4(yw, dyf * HC * rho / uDt, D, cone);
+    o2 = vec4(yw, dT * CP * rho / uDt, (th0-s.x) * CP * rho / uDt, rho);
   }`;
 
   /*
@@ -637,7 +459,7 @@
       if (s > 0.5) continue;
       vec4 v = texelFetch(uS1, c, 0);
       float yw = texelFetch(uS2, c, 0).x;
-      float T = v.x + T0, rho = rhoOf(T, v.y, yw);
+      float T = v.x + T0, rho = texelFetch(uS2,c,0).w;
       kap += kapOf(T, rho, v, yw);
       float T2 = T * T;
       B += SIGMA * (T2 * T2 - T04) / 3.14159265 * 1e-3;
@@ -652,7 +474,8 @@
    * the convection into the surface depends on it, and a torch jet is only 5 cm wide.
    * The ny/4 rows after them, in their first nx/4 columns, are the radiation falling on a
    * surface at 10 cm — (q_iso, q_dir) so that q(n) = q_iso + q_dir·n for the outward
-   * normal n — and how much there is to see there, for the sleep test.
+   * normal n — and how much there is to see there, for the sleep test. The
+   * spare half of these rows carries integrated heat release per block.
    *
    * Rays: a 2D slice of a fire that runs on along the depth, so radiance depends on the
    * direction in the plane only, and q(n) = (π/2)∫ I(φ) max(0, cos(φ − φn)) dφ — the
@@ -660,8 +483,8 @@
    * half-space. A ray that starts inside the liquid is let through until it comes out:
    * a cell centre can lie a few cm under the surface whose flux it stands for.
    */
-  var FS_FEED = HEAD + `
-  uniform sampler2D uPrep, uS1, uS2, uU, uObs;
+  var FS_FEED = HEAD + MAC + `
+  uniform sampler2D uPrep, uS1, uS2;
   uniform vec2 uWorld;
   out vec4 o;
   const int ND = 16;
@@ -670,7 +493,14 @@
     int rowsB = uN.y / 2;
     if (f0.y >= rowsB) {
       ivec2 fc = ivec2(f0.x, f0.y - rowsB);
-      if (fc.x >= uN.x / 4) { o = vec4(0.0); return; }
+      if (fc.x >= uN.x / 4) {
+        ivec2 base = (fc - ivec2(uN.x/4,0)) * 4;
+        float power = 0.0;
+        for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++)
+          power += texelFetch(uS2,base+ivec2(i,j),0).y;
+        o = vec4(power*uDx*uDx*0.001,0,0,0);
+        return;
+      }
       vec2 p0 = (vec2(fc) + 0.5) * 4.0 * uDx;
       float L0 = 0.0; vec2 L1 = vec2(0.0);
       for (int k = 0; k < ND; k++) {
@@ -699,6 +529,7 @@
       float vis = 0.0;
       for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
         ivec2 c = fc * 4 + ivec2(i, j);
+        if (texelFetch(uObs, c, 0).z > 0.5) continue;
         vec4 v = texelFetch(uS1, c, 0);
         vis = max(vis, max(v.x * 0.01, max(v.w * 1000.0, max(v.y * 100.0,
                    (texelFetch(uS2, c, 0).x - YHUM) * 10.0))));
@@ -711,99 +542,111 @@
         ivec2 c = b0 + ivec2(i, j);
         if (texelFetch(uObs, c, 0).z > 0.5) continue;
         vec4 v = texelFetch(uS1, c, 0);
-        acc += vec4(v.x, v.z, v.y, length(texelFetch(uU, c, 0).xy));
+        acc += vec4(v.x, v.z, v.y, length(center(c)));
         n += 1.0;
       }
       o = n > 0.0 ? acc / n : vec4(-1000.0, YO2, 0.0, 0.0);
     }
   }`;
 
-  /*
-   * What the camera sees through the tank: the slice of fire runs on through the
-   * depth of the tank, and the light of each pixel is what that column emits and lets
-   * through. Soot glows as a grey-ish body, κλ = 7·fv/λ, at the Planck radiance of its
-   * temperature, three wavelengths for the three channels; that alone gives the colours
-   * of a fire — dull red at 1000 K, orange, yellow, nearly white at 1600 — and the
-   * camera's exposure is set to a 1400 K flame. The reaction zone itself glows faint
-   * blue (CH* and C2*), visible only where there is no soot to outshine it. Cold soot is
-   * the smoke: it swallows the light behind it. The hot air bends the light behind it
-   * (∇n with n − 1 = 2.9e-4·T0/T) — the shimmer over a fire. Water vapour that cools below
-   * saturation condenses into a white mist.
-   */
-  var FS_FIRE = `#version 300 es
-  precision highp float;
-  uniform sampler2D uScene, uS1, uS2;
-  uniform vec2 uRes, uWorld, uCell;
-  uniform float uPxPerM, uDepth, uExpo, uGlow, uHaze, uAmbient;
-  uniform int uMode;      // 0: over the scene; 1: an overlay, premultiplied
+  // Scale the large reaction rates before filtering. Premultiply by the gas
+  // mask, so bilinear interpolation can never pull a solid's contents into air.
+  var FS_VIEW = HEAD + `
+  uniform sampler2D uS1, uS2, uObs;
+  layout(location = 0) out vec4 a;
+  layout(location = 1) out vec4 b;
+  void main(){
+    ivec2 c = ivec2(gl_FragCoord.xy);
+    vec4 ob = texelFetch(uObs,c,0);
+    vec4 s = texelFetch(uS1,c,0), t = texelFetch(uS2,c,0);
+    float valid = 1.0-ob.z;
+    a = valid * vec4(s.x, s.y, t.x, s.w*t.w);
+    b = vec4(valid*t.w, valid*min(t.y*1e-6,50.0), valid, ob.w);
+  }`;
+
+  var FS_FIRE = HEAD + `
+  uniform sampler2D uScene, uA, uB, uField;
+  uniform vec2 uRes, uWorld;
+  uniform vec4 uTorch;
+  uniform float uPxPerM, uDepth, uExpo, uHaze, uAmbient, uIso;
+  uniform int uMode;
   out vec4 o;
-  const float T0 = ${f(T0)};
-  /*
-   * The density of the gas, kg/m³: an ideal mixture at one atmosphere. The fuel in the
-   * gas is what oil gives off at 400 °C, where it decomposes: fatty acids, acrolein,
-   * alkenes — about the weight of heptane, 0.1 kg/mol (fire codes burn heavy fuels as
-   * such a surrogate). Counted as air, a cell rich in it lost most of its fuel; counted
-   * as whole oil molecules (0.885), a single cell of it lay on the pool like a liquid.
-   */
-  const float MF = 0.1;
-  float rhoOf(float T, float yf, float yw){
-    return 12187.0 / (T * (yf / MF + yw / 0.018 + max(1.0 - yf - yw, 0.0) / 0.029));
-  }
   const vec3 LAM = vec3(0.610e-6, 0.550e-6, 0.465e-6);
   vec3 planck(float T){
     vec3 x = 0.014388 / (LAM * T);
     vec3 l5 = LAM * LAM * LAM * LAM * LAM;
     return 1.191e-16 / l5 / (exp(min(x, vec3(80.0))) - 1.0);
   }
+
+  // A quadratic B-spline, evaluated with four bilinear samples. A single
+  // hot cell has a smooth peak even under the steep visible Planck curve.
   void main(){
-    vec2 fr = gl_FragCoord.xy;
-    vec2 g = vec2(fr.x, uRes.y - fr.y) / uPxPerM / uWorld;     // y down, like the grid
-    vec4 s1 = texture(uS1, g);
-    vec4 s2 = texture(uS2, g);
-    float T = s1.x + T0;
-    float rho = rhoOf(T, max(s1.y, 0.0), max(s2.x, 0.0));
-    float fv = max(s1.w, 0.0) * rho / 1800.0;
+    vec2 fr = gl_FragCoord.xy, uv = fr / uRes;
+    vec2 n = vec2(uN), p = vec2(uv.x,1.0-uv.y) * n;
+    vec2 t = fract(p);
+    vec2 lo = 0.5*(1.0-t)*(1.0-t), hi = 0.5*t*t;
+    vec2 l = (floor(p)+0.5-lo/(1.0-hi))/n, h = (floor(p)+1.5)/n;
+    vec4 a0 = texture(uA,l), a1 = texture(uA,vec2(h.x,l.y));
+    vec4 a2 = texture(uA,vec2(l.x,h.y)), a3 = texture(uA,h);
+    vec4 a = mix(mix(a0,a1,hi.x),mix(a2,a3,hi.x),hi.y);
+    vec4 b = mix(mix(texture(uB,l),texture(uB,vec2(h.x,l.y)),hi.x),
+                 mix(texture(uB,vec2(l.x,h.y)),texture(uB,h),hi.x),hi.y);
+    float mask = smoothstep(0.3,0.8,b.z);
+    if (uMode == 0) {
+      float D = texture(uField,uv).r;
+      float cover = smoothstep(uIso * ${f(WR.splat.COVER_LO)}, uIso * ${f(WR.splat.COVER_HI)}, D);
+      mask = (1.0-cover) * smoothstep(0.3,0.8,b.z+b.w) * smoothstep(0.0,0.12,b.z);
+    }
+    a /= max(b.z,0.001);
+    float rho = b.x / max(b.z,0.001);
+    float T = T0+a.x;
+    float fv = a.w / 1800.0;
     vec3 tr = exp(-7.0 * fv / LAM * uDepth);
-    vec3 em = planck(T) * (1.0 - tr) * uExpo;
-    em += vec3(0.25, 0.45, 1.0) * s2.y * uDepth * uGlow;
-    // the torch's own cone: a clean propane flame shows only this blue
-    em += vec3(0.35, 0.55, 1.6) * s2.w * s2.w * 1.4;
+    // Compress the luminous range before bloom. Leave cold smoke unlit.
+    float lightT = clamp(1270.0 + 0.37*(T-1100.0), 950.0, 1490.0);
+    if (uMode == 0) lightT = min(lightT, 1390.0); // HDR bloom adds the rest
+    vec3 em = planck(lightT) * uExpo * (1.0-tr) * smoothstep(670.0,1020.0,T);
+    em += vec3(1.0,0.34,0.045) * (1.0-exp(-b.y*0.15)) * 0.65;
+    // The blue inner cone follows the nozzle. Fade it into the heated jet.
+    vec2 d = (p-uTorch.xy) / uTorch.z;
+    float radius = max(0.02,0.86-0.18*d.y);
+    float cone = (1.0-smoothstep(0.35,1.0,abs(d.x)/radius))
+               * smoothstep(-0.2,0.2,d.y) * (1.0-smoothstep(1.0,4.5,d.y)) * uTorch.w;
+    em = mix(em, vec3(0.08,0.60,2.4), cone);
+    tr *= 1.0-0.88*cone;
 
-    // steam: what the air at T cannot hold condenses (10 µm droplets: β = 150·LWC)
-    float X = exp(-4890.0 * (1.0 / T - 1.0 / 373.15));
-    X = min(X, 0.999);
-    float ysat = X * 0.018 / (X * 0.018 + (1.0 - X) * 0.029);
-    float mist = max(s2.x - ysat, 0.0) * rho;
-    float tm = exp(-150.0 * mist * uDepth);
+    float Xw = min(exp(-4890.0 * (1.0 / T - 1.0 / 373.15)),0.999);
+    float ysat = Xw * 0.018 / (Xw * 0.018 + (1.0-Xw) * 0.029);
+    float tm = exp(-150.0 * max(a.z-ysat,0.0) * rho * uDepth);
+    float Xo = min(exp(-${f(oil.hv)} * (1.0 / T - 1.0 / ${f(oil.Tb)})), 0.999);
+    float yfs = Xo * MF / (Xo * MF + (1.0-Xo) * 0.029);
+    // A distribution of tar dew points softens the transition into oil fog.
+    float condensed = a.y*a.y / max(a.y + yfs, 1e-8) * (1.0-smoothstep(480.0,650.0,T));
+    float ta = exp(-400.0 * condensed * rho * uDepth);
 
-    // Fuel vapour that has cooled below its dew point (the same vapour pressure curve
-    // as the liquid's): the grey smoke over oil heated past its smoke point. Most of
-    // what a hot pool gives off has cracked into light gases that stay gas; the tars,
-    // a tenth of it, condense — sub-micron droplets, ~4 m² of shadow per gram.
-    float Xo = min(exp(-31700.0 * (1.0 / T - 1.0 / 673.0)), 0.999);
-    float yfs = Xo * MF / (Xo * MF + (1.0 - Xo) * 0.029);
-    float ta = exp(-400.0 * max(s1.y - yfs, 0.0) * rho * uDepth);
-
-    // smoke scatters a fifth of the light that falls on it, mist and oil fog most of it
-    vec3 lit = em + ((1.0 - tr) * 0.2 * uAmbient * tm + (1.0 - tm) * uAmbient * 0.9) * ta
-             + (1.0 - ta) * uAmbient * vec3(0.55, 0.56, 0.60);
-    vec3 keep = tr * tm * ta;
+    vec3 lit = em + ((1.0-tr)*0.10*uAmbient*tm + (1.0-tm)*uAmbient*0.9)*ta
+             + (1.0-ta)*uAmbient*vec3(0.55,0.56,0.60);
+    vec3 keep = mix(vec3(1), tr*tm*ta, mask);
     if (uMode == 1) {
-      lit = 1.0 - exp(-lit);
-      o = vec4(lit, dot(keep, vec3(0.3, 0.5, 0.2)));
+      // Simple draws straight into an sRGB canvas without the HDR post pass.
+      lit = pow(1.0-exp(-lit),vec3(1.0/2.2));
+      o = vec4(lit*mask, dot(keep, vec3(0.3,0.5,0.2)));
       return;
     }
-    vec2 e = uCell;
-    float il = 1.0 / (texture(uS1, g - vec2(e.x, 0.0)).x + T0);
-    float ir = 1.0 / (texture(uS1, g + vec2(e.x, 0.0)).x + T0);
-    float it = 1.0 / (texture(uS1, g - vec2(0.0, e.y)).x + T0);
-    float ib = 1.0 / (texture(uS1, g + vec2(0.0, e.y)).x + T0);
-    vec2 grad = vec2(ir - il, ib - it) / (2.0 * e * uWorld);   // 1/(K·m)
-    vec2 off = 2.9e-4 * T0 * grad * uDepth * uHaze * uPxPerM;   // px, y down
-    vec3 bg = texture(uScene, (fr + vec2(off.x, -off.y)) / uRes).rgb;
-    o = vec4(bg * keep + lit, 1.0);
+    vec2 e = 1.0/n, g = p/n;
+    float il = 1.0/(texture(uA,g+vec2(-e.x,0)).x+T0);
+    float ir = 1.0/(texture(uA,g+vec2(e.x,0)).x+T0);
+    float it = 1.0/(texture(uA,g+vec2(0,-e.y)).x+T0);
+    float ib = 1.0/(texture(uA,g+vec2(0,e.y)).x+T0);
+    vec2 grad = vec2(ir-il, ib-it)/(2.0*e*uWorld);
+    // Suppress refraction if either end of the difference straddles a solid.
+    float clear = texture(uB,g+vec2(-e.x,0)).z * texture(uB,g+vec2(e.x,0)).z
+                * texture(uB,g+vec2(0,-e.y)).z * texture(uB,g+vec2(0,e.y)).z;
+    clear = smoothstep(0.95,1.0,clear) * mask * keep.g;
+    vec2 off = clamp(2.9e-4*T0*grad*uDepth*uHaze*uPxPerM,vec2(-2),vec2(2))*clear;
+    vec3 bg = texture(uScene,(fr+vec2(off.x,-off.y))/uRes).rgb;
+    o = vec4(bg*keep + lit*mask,1);
   }`;
-
   /* ------------------------------------------------------------------------------- */
 
   function Gas(renderer, opts) {
@@ -817,17 +660,18 @@
     this.fx = nx / 4; this.fy = ny / 4;            // the feedback grid, 10 cm cells
     this.C = C;
 
-    var lin = !!gl.getExtension('OES_texture_float_linear');
-    var SF = lin ? gl.RGBA32F : gl.RGBA16F, ST = lin ? gl.FLOAT : gl.HALF_FLOAT;
+    var SF = gl.RGBA32F, ST = gl.FLOAT;
     var mk = U.makeTarget, N = gl.NEAREST, L = gl.LINEAR;
     this.U = [mk(gl, nx, ny, gl.RG32F, gl.RG, gl.FLOAT, N), mk(gl, nx, ny, gl.RG32F, gl.RG, gl.FLOAT, N)];
     this.P = [mk(gl, nx, ny, gl.RG32F, gl.RG, gl.FLOAT, N), mk(gl, nx, ny, gl.RG32F, gl.RG, gl.FLOAT, N)];
-    this.S = [mk(gl, nx, ny, SF, gl.RGBA, ST, L, { extra: 1 }), mk(gl, nx, ny, SF, gl.RGBA, ST, L, { extra: 1 })];
+    this.S = [mk(gl, nx, ny, SF, gl.RGBA, ST, N, { extra: 1 }), mk(gl, nx, ny, SF, gl.RGBA, ST, N, { extra: 1 })];
+    this.FLUX = mk(gl, nx, ny, SF, gl.RGBA, ST, N);
     this.DIV = mk(gl, nx, ny, gl.RG32F, gl.RG, gl.FLOAT, N);
     this.CURL = mk(gl, nx, ny, gl.RG32F, gl.RG, gl.FLOAT, N);
     this.OBS = mk(gl, nx, ny, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, N);
     this.LIQ = mk(gl, nx, ny, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, N);
     this.SRC = mk(gl, nx, ny, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, N);
+    this.VIEW = mk(gl, nx, ny, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, L, { extra: 1 });
     this.PREP = mk(gl, nx / 2, ny / 2, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, L);
     this.fbW = nx / 2; this.fbH = ny / 2 + this.fy;
     this.FB = mk(gl, this.fbW, this.fbH, gl.RGBA32F, gl.RGBA, gl.FLOAT, N);
@@ -841,9 +685,11 @@
     this.pDiv = P(gl, VS, FS_DIV, 'gas divergence');
     this.pJac = P(gl, VS, FS_JAC, 'gas jacobi');
     this.pGrad = P(gl, VS, FS_GRAD, 'gas gradient');
+    this.pFlux = P(gl, VS, FS_FLUX, 'gas flux');
     this.pScal = P(gl, VS, FS_SCAL, 'gas scalars');
     this.pPrep = P(gl, VS, FS_PREP, 'gas radiation');
     this.pFeed = P(gl, VS, FS_FEED, 'gas feedback');
+    this.pView = P(gl, VS, FS_VIEW, 'gas view');
     this.pFire = P(gl, VS, FS_FIRE, 'fire');
 
     var maxP = opts.maxParticles || 22000;
@@ -905,7 +751,7 @@
       gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.S[i].fbo);
       gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0.233, 0]);
-      gl.clearBufferfv(gl.COLOR, 1, [0.0073, 0, 0, 0]);
+      gl.clearBufferfv(gl.COLOR, 1, [0.0073, 0, 0, 12187 / (T0 * (0.0073 / 0.018 + 0.9927 / 0.029))]);
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.FB.fbo);
     gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
@@ -914,6 +760,8 @@
       if (this.ring[i].sync) { gl.deleteSync(this.ring[i].sync); this.ring[i].sync = null; }
       this.ring[i].seen = false;
     }
+    this.first = true; this.readFrame = 0;
+    this.power = 0;
     this.fb = null;
     this.active = false;
     this.quiet = 0;
@@ -995,7 +843,7 @@
   Gas.prototype.torchUniform = function (u) {
     var t = this.torch, gl = this.gl;
     gl.uniform4f(u.uTorch, t.x / this.dx, t.y / this.dx, C.JET_R / this.dx, t.on ? 1 : 0);
-    gl.uniform1f(u.uJetV, C.JET_V);
+    if (u.uJetV) gl.uniform1f(u.uJetV, C.JET_V);
   };
 
   Gas.prototype.substep = function (h, srcK, iters) {
@@ -1024,9 +872,13 @@
     this.bindTex(0, this.U[this.cur].tex, this.pDiv, 'uU');
     this.bindTex(1, this.OBS.tex, this.pDiv, 'uObs');
     this.bindTex(2, this.S[this.curS].tex2, this.pDiv, 'uS2');
+    this.bindTex(3, this.S[this.curS].tex, this.pDiv, 'uS1');
     r.fullscreen(this.DIV);
 
-    // pressure, warm-started from the last step
+    // Residual volume error is already carried in rho. Recycling the old
+    // potential as well would feed low-frequency pressure waves back into it.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.P[this.curP].fbo);
+    gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
     u = this.use(this.pJac, h);
     this.bindTex(1, this.DIV.tex, this.pJac, 'uDiv');
     for (var k = 0; k < iters; k++) {
@@ -1046,6 +898,14 @@
 
     // the scalars and the chemistry
     a = this.S[this.curS]; b = this.S[1 - this.curS];
+    u = this.use(this.pFlux, h);
+    this.bindTex(0, this.U[this.cur].tex, this.pFlux, 'uU');
+    this.bindTex(1, a.tex, this.pFlux, 'uS1');
+    this.bindTex(2, a.tex2, this.pFlux, 'uS2');
+    this.bindTex(3, this.OBS.tex, this.pFlux, 'uObs');
+    gl.uniform1i(u.uFirst, this.first);
+    r.fullscreen(this.FLUX);
+
     u = this.use(this.pScal, h);
     this.bindTex(0, this.U[this.cur].tex, this.pScal, 'uU');
     this.bindTex(1, a.tex, this.pScal, 'uS1');
@@ -1054,6 +914,9 @@
     this.bindTex(4, this.SRC.tex, this.pScal, 'uSrc');
     this.bindTex(5, this.CURL.tex, this.pScal, 'uCurl');
     this.bindTex(6, this.FB.tex, this.pScal, 'uFB');
+    this.bindTex(7, this.FLUX.tex, this.pScal, 'uFlux');
+    gl.uniform1i(u.uFirst, this.first);
+    this.first = false;
     gl.uniform1f(u.uSrcK, srcK);
     this.torchUniform(u);
     r.fullscreen(b);
@@ -1077,8 +940,8 @@
     gl.disable(gl.BLEND);
     this.obstacles(liquid);
     var hasSrc = this.sources(src);
-    var nsub = Math.max(1, Math.min(4, Math.ceil(dt * 120 - 1e-6)));
-    for (var s = 0; s < nsub; s++) this.substep(dt / nsub, hasSrc ? 1 / nsub : 0, 30);
+    var nsub = Math.max(1, Math.min(13, Math.ceil(dt * 180 - 1e-6)));
+    for (var s = 0; s < nsub; s++) this.substep(dt / nsub, hasSrc ? 1 / nsub : 0, 16);
     this.feedback();
     this.lastFed = fed;
     gl.bindVertexArray(null);
@@ -1102,9 +965,10 @@
     gl.uniform2f(u.uWorld, this.Wm, this.Hm);
     this.r.fullscreen(this.FB);
 
-    // one readback in flight at a time: the next waits until this one is read
+    // Keep GPU radiation current. CPU feedback can skip alternate frames and
+    // must not overwrite an outstanding read.
     var slot = this.ring[0];
-    if (slot.sync) return;
+    if ((this.readFrame++ & 1) || slot.sync) return;
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.buf);
     gl.readPixels(0, 0, this.fbW, this.fbH, gl.RGBA, gl.FLOAT, 0);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
@@ -1122,9 +986,14 @@
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     gl.deleteSync(s.sync); s.sync = null;
     this.fb = this.fbRaw;
-    var W = this.fbW, a0 = this.ny / 2, vis = 0, j;
+    var W = this.fbW, a0 = this.ny / 2, vis = 0, power = 0, j;
     for (j = 0; j < this.fy; j++)
-      for (i = 0; i < this.fx; i++) vis = Math.max(vis, this.fbRaw[((a0 + j) * W + i) * 4 + 3]);
+      for (i = 0; i < this.fx; i++) {
+        var index = ((a0 + j) * W + i) * 4;
+        vis = Math.max(vis, this.fbRaw[index + 3]);
+        power += this.fbRaw[index + 4 * this.fx];
+      }
+    this.power = power; // kW/m in the last sampled gas substep
     this.maxVis = vis;
     // nothing left to see, nothing feeding it: go to sleep, and clean
     if (vis < 0.02 && !this.torch.on && !this.lastFed) {
@@ -1187,15 +1056,26 @@
   }
   var EXPO = 2.0 / planckG(1400);
 
-  Gas.prototype.fireUniforms = function (u, p, mode) {
+  Gas.prototype.fireUniforms = function (p, mode, srcTex) {
     var gl = this.gl, r = this.r;
+    gl.disable(gl.BLEND);
+    this.use(this.pView);
+    this.bindTex(0, this.S[this.curS].tex, this.pView, 'uS1');
+    this.bindTex(1, this.S[this.curS].tex2, this.pView, 'uS2');
+    this.bindTex(2, this.OBS.tex, this.pView, 'uObs');
+    r.fullscreen(this.VIEW);
+    var u = this.use(this.pFire);
+    this.bindTex(0, srcTex || this.VIEW.tex, this.pFire, 'uScene');
+    this.bindTex(1, this.VIEW.tex, this.pFire, 'uA');
+    this.bindTex(2, this.VIEW.tex2, this.pFire, 'uB');
+    this.bindTex(3, r.fieldA.tex, this.pFire, 'uField');
+    gl.uniform1f(u.uIso, r.iso);
+    this.torchUniform(u);
     gl.uniform2f(u.uRes, r.W, r.H);
     gl.uniform2f(u.uWorld, this.Wm, this.Hm);
-    gl.uniform2f(u.uCell, 1 / this.nx, 1 / this.ny);
     gl.uniform1f(u.uPxPerM, r.pxPerM);
     gl.uniform1f(u.uDepth, p.tankDepth || 2.4);
     gl.uniform1f(u.uExpo, EXPO * (p.fireExposure || 1));
-    gl.uniform1f(u.uGlow, 6e-8);
     gl.uniform1f(u.uHaze, p.haze === undefined ? 1 : p.haze);
     gl.uniform1f(u.uAmbient, mode ? 0.35 : 0.6 * (p.backLight || 1));
     gl.uniform1i(u.uMode, mode);
@@ -1203,22 +1083,14 @@
 
   /* The pretty render: the scene in src, the fire composited over it into dst. */
   Gas.prototype.composite = function (srcTex, dst, p) {
-    var gl = this.gl, u = this.use(this.pFire);
-    this.bindTex(0, srcTex, this.pFire, 'uScene');
-    this.bindTex(1, this.S[this.curS].tex, this.pFire, 'uS1');
-    this.bindTex(2, this.S[this.curS].tex2, this.pFire, 'uS2');
-    this.fireUniforms(u, p, 0);
-    gl.disable(gl.BLEND);
+    this.fireUniforms(p, 0, srcTex);
     this.r.fullscreen(dst);
   };
 
   /* The simple render: the fire blended straight onto the screen. */
   Gas.prototype.overlay = function (p) {
-    var gl = this.gl, u = this.use(this.pFire);
-    this.bindTex(1, this.S[this.curS].tex, this.pFire, 'uS1');
-    this.bindTex(2, this.S[this.curS].tex2, this.pFire, 'uS2');
-    this.bindTex(0, this.S[this.curS].tex2, this.pFire, 'uScene');   // not read
-    this.fireUniforms(u, p, 1);
+    var gl = this.gl;
+    this.fireUniforms(p, 1);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.SRC_ALPHA);
     this.r.fullscreen(null);
