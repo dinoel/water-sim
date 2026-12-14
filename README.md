@@ -285,7 +285,8 @@ The particles are not drawn as circles. The passes:
 
 1. **the scene** — the background and the walls, shaded straight from the SDF;
 2. **splat** — the particles are smeared with gaussians into a float buffer: R the
-   density, GB the velocity, A the foaminess; into a second buffer, the liquid shares;
+   density, GB the velocity, A the foaminess; into a second buffer, the liquid shares.
+   Both are at half the screen resolution (see Performance);
 3. **the blur** of both fields — under it the jitter of the particles disappears;
 4. **"how much liquid is above"** — for depth darkening;
 5. **the composite** — the isolevel gives the coverage, the pseudo-height `√(D−T)` gives
@@ -379,9 +380,17 @@ numbers were chosen for a fourfold brightness difference between the lamp and th
 corner.
 
 **Capillary ripple.** Smooth water does not exist, and it is exactly the fine ripple that
-gives the fractional shimmer by which the eye recognises a liquid. Two octaves of noise,
+gives the fractional shimmer by which the eye recognises a liquid. Two scales of noise,
 carried by the velocity field — the ripple lives on the flow rather than shimmering in
-place.
+place. The noise is read from a table baked once at start (see Performance), and it is
+carried the way flow maps do it: two layers half a second apart, each shifted by the
+flow for at most a second and then restarted where its weight is zero. The shift used to
+be `velocity × clock`, which grows without end: after a minute a change of a few cm/s
+between two frames moved the pattern by whole cells, and the ripple on moving water
+turned into per-pixel speckle that crawled. Measured on the same particles at different
+clock readings, the water pixels that jump by more than 16 levels between two frames
+went from 0.85 % at 3 s to 1.34 % at 5 min (0.34 % with the ripple off); now they stay at
+0.5–0.7 %.
 
 **There is something to reflect.** Water has almost no colour of its own and lives by
 showing what is around it, so instead of a gradient the reflection holds a rough "room":
@@ -511,7 +520,54 @@ micrometre moves the mean kinetic energy 2.5 s later anywhere between 1.04 and 1
 The multi-threaded step gains only a few per cent from this round: of the four, only the
 collision march and the forces cache apply to it.
 
-What was tried and rejected: replacing the Spiky gradient with the Poly6 gradient removes
+### The render on the GPU
+
+The stats line shows `gpu … ms` — what the card spent on the frame, read back from
+timer queries a few frames late, so that asking does not stall it. Per pass it is in the
+console: `app.renderer.timer.ms`. Each pass has its own query: one query around the
+whole frame returned 0.12 ms on an Iris Xe under ANGLE for a frame that took 5.3.
+
+Measured on that Iris Xe, 5 400 particles at medium quality, the old and the new
+renderer drawing the same frames in one process, alternating:
+
+| pass | before, ms | after, ms |
+|---|---|---|
+| splat | 3.17 | 1.17 |
+| blur | 1.25 | 0.21 |
+| how much is above | 0.57 | 0.09 |
+| composite | 1.06 | 0.59 |
+| spray, halo, merge | 0.37 | 0.36 |
+| **frame** | **6.47** | **2.45** |
+
+At high quality (8 500 particles) 6.2 → 2.7 ms. What gave it:
+
+- **The density field at half resolution.** Every particle is a blob 53 px across,
+  blended into two half-float buffers: 11 million read-modify-writes a frame, and the
+  blur read them all again. The blob is a gaussian of σ ≈ 9 px and the blur adds 2, so
+  a 2-pixel texel still samples it four times per σ; the composite reads it back
+  bilinearly, and the normal and the caustics take their differences 1.25 texels wide as
+  before, with the gains rescaled. Against the full-resolution field the frame differs
+  by at most 18 levels of 255, along the rim of the water; 99 % of the water pixels
+  differ by 7 or less. The blur is the same σ = 2 px, now a 1-4-6-4-1 binomial; the "how
+  much is above" pass reads the smaller field and got six times cheaper on its own.
+- **A noise table instead of noise in place.** The ripple evaluated eight fbm per water
+  pixel — 160 `sin`. The same value noise is now baked once into a tileable 512² texture
+  with mipmaps, and the ripple and the foam read it eight times. At its finest octaves
+  the old noise had a lattice smaller than a pixel: that was not ripple but per-pixel
+  noise; the mipmaps filter it out exactly where it is too fine. An integer hash
+  computed in place was tried first: with fewer hashes than the `sin` version the
+  composite still got slower on this card (1.2 → 2.1 ms) — its 32-bit integer
+  multiplies are slow.
+
+What is left of the splat is the ordering of overlapping fragments: some forty blobs
+cover each texel of the field. Measured and ruled out: the fragment shader (a constant
+output costs the same), the blending (off: the same), the second buffer (dropped: the
+same), the upload of the particles (skipped: the same) and the per-instance cost
+(empty quads: 0.06 ms).
+
+### Tried and rejected in the physics
+
+Replacing the Spiky gradient with the Poly6 gradient removes
 the root and the division from the hot loop and gives 21 % of speed, but the particles
 stick together into coincident pairs (a minimum distance of 0.02·dp) and a column of water
 falls apart. The reason is common to all kernels of this kind: a gradient of the form "a

@@ -36,6 +36,21 @@
   var STRETCH_MIN = 1.5;                    // m/s, below which we do not stretch at all
   var ISO_FRAC = 0.5;                       // isolevel = half the packing density
   var COVER_LO = 0.65, COVER_HI = 1.15;     // the bounds of the coverage transition
+  /*
+   * The density field is splatted and blurred at half the screen resolution. It was
+   * the bulk of the frame: every particle is a blob 53 px across, blended into two
+   * half-float targets — 11 million read-modify-writes at 5 400 particles, 2.5 of the
+   * 5.2 ms of a frame on an Iris Xe, and the blur read it all again for another 1.1.
+   * At half resolution both are a quarter of the pixels. Nothing is lost that is there:
+   * the blob is a gaussian of σ = R/3 (9 px at medium quality, 7 at high) and the blur
+   * adds 2 more, so a 2-pixel texel samples it four times over per σ, and the composite
+   * reads it back bilinearly. The texel values are the same field sampled more sparsely,
+   * so the isolevel and its calibration do not change.
+   */
+  var FIELD_SCALE = 0.5;
+  // The normal and the laplacian of the surface are finite differences 1.25 texels wide
+  // as before — in screen pixels that is now 2.5. Their gains are rescaled to match.
+  var NORMAL_E = 1.25 / FIELD_SCALE;
 
   /*
    * How many times the blob is stretched along the velocity. Below STRETCH_MIN we do
@@ -81,6 +96,60 @@
     float s = 0.0, a = 0.5;
     for(int i = 0; i < 5; i++){ s += a * noise(p); p *= 2.03; a *= 0.5; }
     return s;
+  }`;
+
+  /*
+   * The noise table of the water: the same fbm as above, baked once into a tileable
+   * texture and read back with mipmaps.
+   *
+   * The ripple used to evaluate it in place, eight fbm per water pixel: 160 sin. On top
+   * of the cost, at the finest octaves the lattice was smaller than a pixel — those
+   * octaves were not ripple but per-pixel noise that crawled from frame to frame. Read
+   * from a mipmapped texture they are filtered out where they are too fine, and only
+   * there.
+   *
+   * Three independent fbm: R and G tilt the ripple, B makes the foam clumps. The tile
+   * is NOISE_P lattice cells of the coarsest octave across; every octave has a whole
+   * number of cells in it (the lacunarity is 2 rather than 2.03) and its lattice is
+   * wrapped, so the edges meet. The octaves are shifted against each other by a
+   * fraction of a cell — with an exact factor of 2 their lattices would otherwise line
+   * up and leave a grid in the pattern. The values are the same value noise as before,
+   * so the spread of the ripple carries over, less what the mipmaps filter out.
+   */
+  var NOISE_N = 512, NOISE_P = 16;
+  function noiseLod(cellsPerPx) {
+    return Math.max(0, Math.log2(cellsPerPx * NOISE_N / NOISE_P)).toFixed(3);
+  }
+  var FS_NOISE = `#version 300 es
+  precision highp float;
+  out vec4 o;
+  // after Quilez, "Integer Hash - III": exact, and the same on every GPU
+  uint ihash(uvec2 x){
+    uvec2 q = 1103515245U * ((x >> 1U) ^ x.yx);
+    return 1103515245U * (q.x ^ (q.y >> 3U));
+  }
+  float lattice(vec2 i, float per, uint seed){
+    uvec2 q = uvec2(mod(i, per));
+    return float(ihash(q + uvec2(seed * 7919U, seed * 104729U))) * (1.0 / 4294967296.0);
+  }
+  float pnoise(vec2 p, float per, uint seed){
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(lattice(i, per, seed),             lattice(i + vec2(1, 0), per, seed), f.x),
+               mix(lattice(i + vec2(0, 1), per, seed), lattice(i + vec2(1, 1), per, seed), f.x), f.y);
+  }
+  float pfbm(vec2 p, uint ch){
+    float s = 0.0, a = 0.5, per = ${NOISE_P.toFixed(1)};
+    for (int k = 0; k < 5; k++) {
+      vec2 sh = vec2(0.37, 0.71) * float(k);
+      s += a * pnoise(p + sh, per, ch * 8U + uint(k));
+      p *= 2.0; per *= 2.0; a *= 0.5;
+    }
+    return s;
+  }
+  void main(){
+    vec2 p = gl_FragCoord.xy / ${NOISE_N.toFixed(1)} * ${NOISE_P.toFixed(1)};
+    o = vec4(pfbm(p, 0U), pfbm(p, 1U), pfbm(p, 2U), 1.0);
   }`;
 
   /* --- the background and the walls --------------------------------- */
@@ -419,19 +488,15 @@
   void main(){
     vec2 texel = 1.0 / uSrcRes;
     vec2 uv = gl_FragCoord.xy * texel;
-    // 9 samples, taken pairwise by bilinear sampling = a gaussian of width ~13
-    const float off[5] = float[5](0.0, 1.4117, 3.2941, 5.1765, 7.0588);
-    const float wt[5]  = float[5](0.1964, 0.2969, 0.0944, 0.0104, 0.0003);
-    vec4 s = texture(uSrc, uv) * wt[0];
-    vec4 sm = texture(uSrcMat, uv) * wt[0];
-    for (int i = 1; i < 5; i++){
-      vec2 d = uDir * off[i] * texel;
-      s += texture(uSrc, uv + d) * wt[i];
-      s += texture(uSrc, uv - d) * wt[i];
-      sm += texture(uSrcMat, uv + d) * wt[i];
-      sm += texture(uSrcMat, uv - d) * wt[i];
-    }
-    o = s; oMat = sm;
+    /*
+     * A gaussian of σ = 2 screen pixels, as it always was (at full resolution it was the
+     * binomial of 17 taps). On the half-resolution field that is σ = 1 texel: the
+     * binomial 1-4-6-4-1, its outer pairs read by one bilinear sample each at 1.2.
+     */
+    vec2 d = uDir * 1.2 * texel;
+    o = texture(uSrc, uv) * 0.375 + (texture(uSrc, uv + d) + texture(uSrc, uv - d)) * 0.3125;
+    oMat = texture(uSrcMat, uv) * 0.375
+         + (texture(uSrcMat, uv + d) + texture(uSrcMat, uv - d)) * 0.3125;
   }`;
 
   /* --- how much water is above a pixel (for depth darkening) -------- */
@@ -481,8 +546,8 @@
   uniform vec3 uFoamCol[4];
   uniform vec4 uMetal;         // the "metalness" of each liquid
   uniform vec4 uIor;
+  uniform sampler2D uNoise;    // the noise table (FS_NOISE)
   out vec4 o;
-  ` + COMMON + `
 
   float fieldAt(vec2 p){ return texture(uField, p / uRes).r; }
   // The pseudo-height: 0 at the rim of the water, 1 in the full body. The sqrt dome
@@ -491,6 +556,66 @@
   // independent of the particle size.
   float heightAt(vec2 p){
     return sqrt(max(0.0, fieldAt(p) - uIso) / max(uFull - uIso, 1e-4));
+  }
+
+  /*
+   * A pattern carried by the flow, the way flow maps do it (Vlachos, 2010).
+   *
+   * The noise used to be shifted by vel * uTime, a shift that grows without bound: once
+   * the clock has run for a while, a change of the velocity by a few cm/s between two
+   * frames moves the pattern by whole cells, and the ripple on moving water decorrelated
+   * frame to frame the longer the scene ran. Measured on the same particles at different
+   * clock readings, the water pixels jumping by more than 16 levels between two frames
+   * went from 0.85 % at 3 s to 1.34 % at 5 min — the ripple's own share doubled — while
+   * with the ripple off they stayed at 0.34 %.
+   *
+   * Here the shift runs only over a cycle of FLOW_T: two layers half a cycle apart, each
+   * restarting from a fresh pattern at the moment its weight is zero.
+   */
+  const float FLOW_T = 1.0;
+  const float FBM_MEAN = 0.484375;          // 0.5 * (1/2 + 1/4 + ... + 1/32)
+  /*
+   * The table, addressed in lattice cells of its coarsest octave. The level of detail
+   * is given rather than derived: every scale below is a fixed number of cells per
+   * pixel, so it is known in advance — and implicit derivatives would be undefined
+   * anyway after the early return of the dry pixels.
+   */
+  vec3 table(vec2 c, float lod){
+    return textureLod(uNoise, c * ${(1 / NOISE_P).toFixed(6)}, lod).rgb;
+  }
+  // The finer scale of each pair is turned by 37° against the coarser one, so that the
+  // axes of their lattices do not line up.
+  const mat2 TURN = mat2(0.8, 0.6, -0.6, 0.8);
+  // k shifts the layer within the cycle: (time into the cycle, weight, cycle number)
+  vec3 flowPhase(float k){
+    float c = uTime / FLOW_T + k;
+    float ph = fract(c);
+    return vec3(ph * FLOW_T, 1.0 - abs(2.0 * ph - 1.0), floor(c));
+  }
+  // a fresh, bounded offset for every cycle — bounded so the coordinates keep their precision
+  vec2 cycleSeed(float c){ return vec2(fract(c * 0.618034), fract(c * 0.381966 + 0.5)) * 97.0; }
+  /*
+   * A two-valued noise around zero. Two independent layers blended half and half lose
+   * contrast (by √2 at the midpoint), so the blend is renormalised — otherwise the ripple
+   * would visibly pulse once a cycle. The √2 matches the spread of the old differences.
+   */
+  vec2 flowNoise(vec2 p, vec2 v, float lod){
+    vec3 a = flowPhase(0.0), b = flowPhase(0.5);
+    vec2 na = table(p - v * a.x + cycleSeed(a.z), lod).rg - FBM_MEAN;
+    vec2 nb = table(p - v * b.x + cycleSeed(b.z + 0.5), lod).rg - FBM_MEAN;
+    return (na * a.y + nb * b.y) * (1.41421 / sqrt(a.y * a.y + b.y * b.y));
+  }
+  // The foam clumps, carried the same way. Their layers restart a quarter cycle off the
+  // ripple's, so the two never refresh in the same frame.
+  float lumpsAt(vec2 p){
+    return table(p, ${noiseLod(0.09)}).b * 0.65
+         + table(TURN * p * 2.7 + 4.3, ${noiseLod(0.09 * 2.7)}).b * 0.35 - FBM_MEAN;
+  }
+  float flowLumps(vec2 p, vec2 v){
+    vec3 a = flowPhase(0.25), b = flowPhase(0.75);
+    float la = lumpsAt(p - v * a.x + cycleSeed(a.z + 0.25));
+    float lb = lumpsAt(p - v * b.x + cycleSeed(b.z + 0.75));
+    return FBM_MEAN + (la * a.y + lb * b.y) / sqrt(a.y * a.y + b.y * b.y);
   }
 
   // A side view: the camera looks horizontally, the water surface mostly faces the
@@ -568,9 +693,9 @@
     float ior = dot(uIor, frac);
 
     // ---- the surface normal ----
-    float e = 1.25;
-    float hx = heightAt(px + vec2(e, 0.0)) - heightAt(px - vec2(e, 0.0));
-    float hy = heightAt(px + vec2(0.0, e)) - heightAt(px - vec2(0.0, e));
+    const float e = ${NORMAL_E.toFixed(3)}, ek = 1.25 / e;   // see NORMAL_E
+    float hx = (heightAt(px + vec2(e, 0.0)) - heightAt(px - vec2(e, 0.0))) * ek;
+    float hy = (heightAt(px + vec2(0.0, e)) - heightAt(px - vec2(0.0, e))) * ek;
     vec3 nRaw = vec3(-hx * uHeight, -hy * uHeight, 1.0);
     /*
      * The tilt is limited, and this is not cosmetics. The pseudo-height is the root of
@@ -589,18 +714,19 @@
      * exactly the fine ripple that gives the fractional shimmer by which the eye
      * recognises a liquid. Without it the surface reads as a painted gel.
      *
-     * Two octaves of noise, carried by the velocity field (the ripple lives on the flow
+     * Two scales of noise, carried by the velocity field (the ripple lives on the flow
      * rather than shimmering in place) plus a slow drift — so that standing water
      * breathes too. The amplitude grows with motion: calm is smoother, churn is rippled.
+     *
+     * The tilt used to be four finite differences per scale, each a full fbm: eight fbm,
+     * 160 sin per water pixel. With a step of 1.1 lattice cells the two samples of a
+     * difference are as good as independent, so it was in effect a pair of independent
+     * noises — which two channels of the table give in one read, at the same spectrum
+     * and, with the √2, the same spread. The drift was computed and never used; it is now.
      */
-    vec2 flow = px * 0.055 - vel * uTime * 2.2;
-    float r1 = fbm(flow + uTime * 0.09);
-    float r2 = fbm(flow * 2.7 - uTime * 0.13);
-    float rd = 1.1;
-    vec2 g1 = vec2(fbm(flow + vec2(rd, 0.0)) - fbm(flow - vec2(rd, 0.0)),
-                   fbm(flow + vec2(0.0, rd)) - fbm(flow - vec2(0.0, rd)));
-    vec2 g2 = vec2(fbm(flow * 2.7 + vec2(rd, 0.0)) - fbm(flow * 2.7 - vec2(rd, 0.0)),
-                   fbm(flow * 2.7 + vec2(0.0, rd)) - fbm(flow * 2.7 - vec2(0.0, rd)));
+    vec2 g1 = flowNoise(px * 0.055 + uTime * 0.09, vel * 2.2, ${noiseLod(0.055)});
+    vec2 g2 = flowNoise(TURN * (px * 0.055 * 2.7 - uTime * 0.13), TURN * (vel * 2.2 * 2.7),
+                        ${noiseLod(0.055 * 2.7)});
     float amp = uRipple * (0.35 + 0.65 * clamp(length(vel) * 0.5, 0.0, 1.0));
     n = normalize(n + vec3(g1 * amp + g2 * amp * 0.55, 0.0));
 
@@ -706,8 +832,7 @@
     float fo = clamp(foam * uFoamAmt, 0.0, 1.0);
     fo = clamp(fo + edge * fo * 0.9, 0.0, 1.0);
     if (fo > 0.001) {
-      vec2 adv = px * 0.09 - vel * uTime * 1.4;
-      float lumps = fbm(adv) * 0.65 + fbm(adv * 2.7 + 4.3) * 0.35;
+      float lumps = flowLumps(px * 0.09, vel * 1.4);
       fo *= smoothstep(0.18, 0.72, lumps * 0.55 + 0.45 + fo * 0.35);
     }
     /*
@@ -728,7 +853,7 @@
     // it. The sign of the laplacian of the pseudo-height gives both.
     float curv = (heightAt(px + vec2(e,0.0)) + heightAt(px - vec2(e,0.0))
                 + heightAt(px + vec2(0.0,e)) + heightAt(px - vec2(0.0,e))
-                - 4.0 * heightAt(px)) * uHeight;
+                - 4.0 * heightAt(px)) * uHeight * ek * ek;
     float caust = clamp(-curv * 0.55, 0.0, 1.5);
     // the light manages to die out on its way through the body — red first
     col += vec3(0.62, 0.84, 0.95) * Tdown * caust * caust * 0.5 * (1.0 - fo) * (1.0 - metal);
@@ -859,6 +984,83 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /*
+   * GPU timing. What the stats used to call "render" is CPU time: how long it took to
+   * hand the commands over, not how long the card took to draw them — a frame that
+   * costs the GPU 10 ms can show 0.5 there. The timer queries measure the card itself.
+   *
+   * The answer arrives a few frames later; asking for it at once would stall the
+   * pipeline until the GPU catches up, which is exactly the cost being measured. So the
+   * queries go into a queue and are read back when they are ready. A "disjoint" frame
+   * (the GPU changed clocks or was preempted) gives a meaningless number and is dropped.
+   *
+   * Every pass gets its own query and the frame is their sum (per pass in the console:
+   * app.renderer.timer.ms). Not one query around the whole frame: on Intel under ANGLE
+   * (D3D11) such a query returned 0.12 ms for a frame that measurably took 5.3 — about
+   * what the last pass alone costs — while the per-pass queries summed to 5.4.
+   */
+  function GpuTimer(gl) {
+    this.gl = gl;
+    this.ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    this.queue = [];        // [{q, label}] in submission order
+    this.spare = [];
+    this.open = null;
+    this.frame = null;      // per-pass sums of the frame being read back
+    this.bad = false;       // that frame saw a disjoint event
+    this.total = 0;         // the GPU time of a frame, ms, smoothed
+    this.ms = {};           // per pass, ms, smoothed
+    this.log = null;        // set to [] to keep every frame unsmoothed (benchmarks)
+  }
+  GpuTimer.prototype.begin = function (label) {
+    if (!this.ext) return;
+    if (this.open) this.end();
+    var gl = this.gl, q = this.spare.pop() || gl.createQuery();
+    gl.beginQuery(this.ext.TIME_ELAPSED_EXT, q);
+    this.open = { q: q, label: label };
+  };
+  GpuTimer.prototype.end = function () {
+    if (!this.open) return;
+    this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+    this.queue.push(this.open);
+    this.open = null;
+  };
+  /* Marks the end of a frame in the queue, so the per-pass sums add up to frames. */
+  GpuTimer.prototype.endFrame = function () {
+    if (!this.ext) return;
+    this.end();
+    this.queue.push(null);
+    this.poll();
+  };
+  GpuTimer.prototype.poll = function () {
+    var gl = this.gl, ext = this.ext;
+    var disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT);
+    while (this.queue.length) {
+      var e = this.queue[0];
+      if (e === null) {                          // a whole frame has been read back
+        this.queue.shift();
+        var f = this.frame, sum = 0;
+        if (f && !this.bad) {
+          for (var k in f) {
+            sum += f[k];
+            this.ms[k] = this.ms[k] === undefined ? f[k] : this.ms[k] + (f[k] - this.ms[k]) * 0.1;
+          }
+          this.total = this.total ? this.total + (sum - this.total) * 0.1 : sum;
+          if (this.log) { f.total = sum; this.log.push(f); }
+        }
+        this.frame = null; this.bad = false;
+        continue;
+      }
+      if (!gl.getQueryParameter(e.q, gl.QUERY_RESULT_AVAILABLE)) break;
+      var ns = gl.getQueryParameter(e.q, gl.QUERY_RESULT);
+      this.queue.shift();
+      this.spare.push(e.q);
+      if (disjoint) this.bad = true;             // the whole frame goes, not just this pass
+      if (!this.frame) this.frame = {};
+      this.frame[e.label] = (this.frame[e.label] || 0) + ns / 1e6;
+    }
+  };
+
+  /* ------------------------------------------------------------------ */
 
   function Renderer(canvas, cfg) {
     this.canvas = canvas;
@@ -916,6 +1118,8 @@
     this.pBright = program(gl, VS_FULL, FS_BRIGHT, 'bright');
     this.pBloom = program(gl, VS_FULL, FS_BLOOM, 'bloom');
     this.pPost = program(gl, VS_FULL, FS_POST, 'post');
+    this.pNoise = program(gl, VS_FULL, FS_NOISE, 'noise');
+    this.timer = new GpuTimer(gl);
 
     /*
      * The scene is now in a half-float format: in linear light the dark tones take a
@@ -930,9 +1134,11 @@
     this.bloomA = makeTarget(gl, bw, bh, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR);
     this.bloomB = makeTarget(gl, bw, bh, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR);
     // the density field and the field of liquid shares are written and blurred as a pair
-    this.fieldA = makeTarget(gl, W, H, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR,
+    // (at FIELD_SCALE of the screen)
+    var fw = Math.ceil(W * FIELD_SCALE), fh = Math.ceil(H * FIELD_SCALE);
+    this.fieldA = makeTarget(gl, fw, fh, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR,
                              { extra: 1 });
-    this.fieldB = makeTarget(gl, W, H, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR,
+    this.fieldB = makeTarget(gl, fw, fh, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR,
                              { extra: 1 });
     this.above = makeTarget(gl, W >> 1, H >> 1, gl.R16F, gl.RED, gl.HALF_FLOAT, gl.LINEAR);
 
@@ -974,6 +1180,20 @@
 
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
+
+    // the noise table of the water: baked once, then only read (see FS_NOISE)
+    var nt = makeTarget(gl, NOISE_N, NOISE_N, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gl.LINEAR);
+    gl.useProgram(this.pNoise);
+    gl.disable(gl.BLEND);
+    this.fullscreen(nt);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(nt.fbo);
+    this.noiseTex = nt.tex;
+    gl.bindTexture(gl.TEXTURE_2D, nt.tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.generateMipmap(gl.TEXTURE_2D);
   };
 
   Renderer.prototype.makeInstVao = function (prog, buf, attrs, stride) {
@@ -1057,6 +1277,15 @@
   Renderer.prototype.drawSimple = function (fluid) {
     var gl = this.gl, W = this.W, H = this.H, u;
 
+    // the CPU side first: a timer query would count the GPU waiting for it as GPU time
+    var n = Math.min(fluid.n, this.maxParticles), d = this.splatData;
+    for (var i = 0, k = 0; i < n; i++) {
+      d[k++] = fluid.px[i]; d[k++] = fluid.py[i];
+      d[k++] = 0; d[k++] = 0; d[k++] = 0;
+      d[k++] = fluid.mat ? fluid.mat[i] : 0;
+    }
+    this.timer.begin('scene');
+
     // The background and the walls: one SDF sample per pixel, with no intermediate buffers.
     gl.useProgram(this.pSimpleScene);
     u = this.pSimpleScene._u;
@@ -1068,12 +1297,7 @@
     this.fullscreen(null);
 
     // The particles are drawn straight to the screen as flat coloured circles.
-    var n = Math.min(fluid.n, this.maxParticles), d = this.splatData;
-    for (var i = 0, k = 0; i < n; i++) {
-      d[k++] = fluid.px[i]; d[k++] = fluid.py[i];
-      d[k++] = 0; d[k++] = 0; d[k++] = 0;
-      d[k++] = fluid.mat ? fluid.mat[i] : 0;
-    }
+    this.timer.begin('particles');
     gl.bindBuffer(gl.ARRAY_BUFFER, this.splatBuf);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, d, 0, n * 6);
     if (n > 0) {
@@ -1086,10 +1310,34 @@
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
     }
     gl.bindVertexArray(null);
+    this.timer.endFrame();
   };
 
   Renderer.prototype.draw = function (fluid, diffuse, p) {
-    var gl = this.gl, W = this.W, H = this.H, u;
+    var gl = this.gl, W = this.W, H = this.H, u, i, k;
+    var T = this.timer;
+
+    // ---- 0. the CPU side first: a timer query counts the GPU waiting for it ----
+    var n = fluid.n, d = this.splatData;
+    if (n > this.maxParticles) n = this.maxParticles;
+    var fmat = fluid.mat;
+    for (i = 0, k = 0; i < n; i++) {
+      d[k++] = fluid.px[i]; d[k++] = fluid.py[i];
+      d[k++] = fluid.vx[i]; d[k++] = fluid.vy[i];
+      d[k++] = fluid.foam[i]; d[k++] = fmat ? fmat[i] : 0;
+    }
+    var dn = diffuse ? Math.min(diffuse.n, this.maxDiffuse) : 0;
+    if (dn > 0) {
+      var dd = this.diffData, dmat = diffuse.mat;
+      for (i = 0, k = 0; i < dn; i++) {
+        dd[k++] = diffuse.px[i]; dd[k++] = diffuse.py[i];
+        dd[k++] = diffuse.type[i];
+        dd[k++] = diffuse.life[i] / (diffuse.life0[i] || 1);
+        dd[k++] = diffuse.size[i];
+        dd[k++] = dmat ? dmat[i] : 0;
+      }
+    }
+    T.begin('scene');
 
     // ---- 1. the scene (redrawn when the walls or the light have changed) ----
     if (this._bl !== p.backLight || this._fl !== p.fill) {
@@ -1111,19 +1359,14 @@
     }
 
     // ---- 2. the splat of the particles into the float field ----
-    var n = fluid.n, d = this.splatData;
-    if (n > this.maxParticles) n = this.maxParticles;
-    var fmat = fluid.mat;
-    for (var i = 0, k = 0; i < n; i++) {
-      d[k++] = fluid.px[i]; d[k++] = fluid.py[i];
-      d[k++] = fluid.vx[i]; d[k++] = fluid.vy[i];
-      d[k++] = fluid.foam[i]; d[k++] = fmat ? fmat[i] : 0;
-    }
+    T.begin('splat');
     gl.bindBuffer(gl.ARRAY_BUFFER, this.splatBuf);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, d, 0, n * 6);
 
+    // The vertex shader works in screen pixels: clip space lands on whatever viewport
+    // is bound, so the blobs come out the same size on the smaller target.
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fieldA.fbo);
-    gl.viewport(0, 0, W, H);
+    gl.viewport(0, 0, this.fieldA.w, this.fieldA.h);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     if (n > 0) {
@@ -1141,6 +1384,7 @@
     }
 
     // ---- 3. the blur of the field ----
+    T.begin('blur');
     var passes = p.smooth | 0;
     var src = this.fieldA, dst = this.fieldB;
     gl.useProgram(this.pBlur);
@@ -1149,16 +1393,17 @@
     for (var b = 0; b < passes; b++) {
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, src.tex);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, src.tex2);
-      gl.uniform2f(u.uDir, 1, 0); gl.uniform2f(u.uSrcRes, W, H);
+      gl.uniform2f(u.uDir, 1, 0); gl.uniform2f(u.uSrcRes, src.w, src.h);
       this.fullscreen(dst);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, dst.tex);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, dst.tex2);
-      gl.uniform2f(u.uDir, 0, 1); gl.uniform2f(u.uSrcRes, W, H);
+      gl.uniform2f(u.uDir, 0, 1); gl.uniform2f(u.uSrcRes, src.w, src.h);
       this.fullscreen(src);
     }
     var field = src;
 
     // ---- 4. how much water is above ----
+    T.begin('above');
     gl.useProgram(this.pAbove);
     u = this.pAbove._u;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, field.tex);
@@ -1169,12 +1414,15 @@
     this.fullscreen(this.above);
 
     // ---- 5. the water composite ----
+    T.begin('water');
     gl.useProgram(this.pWater);
     u = this.pWater._u;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, field.tex);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.scene.tex);
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.above.tex);
     gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, field.tex2);
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, this.noiseTex);
+    gl.uniform1i(u.uNoise, 4);
     gl.uniform1i(u.uField, 0); gl.uniform1i(u.uScene, 1); gl.uniform1i(u.uAbove, 2);
     gl.uniform1i(u.uMat, 3);
     if (this.matUniforms) {
@@ -1203,16 +1451,8 @@
     this.fullscreen(this.hdr);       // not to the screen but into the HDR buffer
 
     // ---- 6. spray, foam, bubbles ----
-    var dn = diffuse ? Math.min(diffuse.n, this.maxDiffuse) : 0;
+    T.begin('spray');
     if (dn > 0) {
-      var dd = this.diffData, dmat = diffuse.mat;
-      for (i = 0, k = 0; i < dn; i++) {
-        dd[k++] = diffuse.px[i]; dd[k++] = diffuse.py[i];
-        dd[k++] = diffuse.type[i];
-        dd[k++] = diffuse.life[i] / (diffuse.life0[i] || 1);
-        dd[k++] = diffuse.size[i];
-        dd[k++] = dmat ? dmat[i] : 0;
-      }
       gl.bindBuffer(gl.ARRAY_BUFFER, this.diffBuf);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, dd, 0, dn * 6);
       gl.useProgram(this.pDiffuse);
@@ -1236,6 +1476,7 @@
     gl.bindVertexArray(null);
 
     // ---- 7. the halo from the highlights ----
+    T.begin('bloom');
     var bw = this.bloomA.w, bh = this.bloomA.h;
     gl.useProgram(this.pBright);
     u = this.pBright._u;
@@ -1259,6 +1500,7 @@
     }
 
     // ---- 8. tone mapping to the screen ----
+    T.begin('post');
     gl.useProgram(this.pPost);
     u = this.pPost._u;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.hdr.tex);
@@ -1269,6 +1511,7 @@
     gl.uniform1f(u.uBloomAmt, p.bloom);
     gl.uniform1f(u.uVignette, p.vignette);
     this.fullscreen(null);
+    T.endFrame();
   };
 
   return {

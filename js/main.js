@@ -829,6 +829,9 @@
       app.fps.toFixed(0) + ' fps · step ' + app.physMs.toFixed(1) + ' ms' +
       (app.steps > 1 ? ' ×' + app.steps : '') +
       ' · render ' + app.renderMs.toFixed(1) + ' ms' +
+      // the CPU figure above is only the handing over of commands; this is the card
+      (app.renderer.ok && app.renderer.timer.total > 0
+        ? ' · gpu ' + app.renderer.timer.total.toFixed(1) + ' ms' : '') +
       ' · ' + (app.threads > 1 ? app.threads + ' threads' : '1 thread') +
       (app.graphics === 'simple' ? ' · simple' : ' · pretty');
     if (app.speed !== 1) s += ' · speed ×' + app.speed.toFixed(2);
