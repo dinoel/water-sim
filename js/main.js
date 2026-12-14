@@ -8,7 +8,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '8';        // busts the worker cache on edits
+  var APP_VERSION = '9';        // busts the worker cache on edits
   var CW = 1280, CH = 720;
   var WORLD_W = 8.0, WORLD_H = 4.5;
   var PX_PER_M = CW / WORLD_W;

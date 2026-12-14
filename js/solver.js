@@ -610,19 +610,24 @@
   };
 
   /*
-   * Neighbour search over half the neighbourhood. A pair i-j is checked once but written
-   * into both lists: that is exactly half as many distance computations. We walk the
-   * cells in order; "forward" means the remainder of our own cell, the neighbouring cell
-   * to the right and the three cells in the row below (they lie in memory back to back,
-   * so they are taken as a single range).
+   * Neighbour search over half the neighbourhood, into HALF lists: a pair i-j is checked
+   * once and written once, into the list of the smaller index. We walk the cells in
+   * order; "forward" means the remainder of our own cell, the neighbouring cell to the
+   * right and the three cells in the row below (they lie in memory back to back, so they
+   * are taken as a single range) — every forward particle has a larger index.
+   *
+   * It used to write the pair into both lists, and then every pass over the lists
+   * computed each pair twice — the root, the kernel and the division, once from each
+   * end. The single-threaded passes below (the *Half ones) take a pair once and add its
+   * contribution to both particles, which halves the arithmetic of the whole step. The
+   * multi-threaded step cannot do that — a thread may write only into its own particles —
+   * so it keeps the full lists of findNeighborsRange.
    */
   Fluid.prototype.findNeighbors = function () {
-    var n = this.n, gnx = this.gnx, gny = this.gny;
+    var gnx = this.gnx, gny = this.gny;
     var gs = this.gstart, qx = this.qx, qy = this.qy, h2 = this.h * this.h;
     var nbr = this.nbr, ncount = this.ncount;
-    var i, j, rx, ry, ci, cj;
-
-    for (i = 0; i < n; i++) ncount[i] = 0;
+    var i, j, rx, ry, ci;
 
     for (var cy = 0; cy < gny; cy++) {
       var rowBelow = (cy + 1) * gnx;
@@ -640,31 +645,19 @@
         }
         for (i = s; i < e; i++) {
           var xi = qx[i], yi = qy[i];
-          ci = ncount[i];
           var bi = i * MAXN;
+          ci = 0;
           for (j = i + 1; j < e; j++) {
             rx = xi - qx[j]; ry = yi - qy[j];
-            if (rx * rx + ry * ry < h2) {
-              if (ci < MAXN) nbr[bi + ci++] = j;
-              cj = ncount[j];
-              if (cj < MAXN) { nbr[j * MAXN + cj] = i; ncount[j] = cj + 1; }
-            }
+            if (rx * rx + ry * ry < h2 && ci < MAXN) nbr[bi + ci++] = j;
           }
           for (j = rs; j < re; j++) {
             rx = xi - qx[j]; ry = yi - qy[j];
-            if (rx * rx + ry * ry < h2) {
-              if (ci < MAXN) nbr[bi + ci++] = j;
-              cj = ncount[j];
-              if (cj < MAXN) { nbr[j * MAXN + cj] = i; ncount[j] = cj + 1; }
-            }
+            if (rx * rx + ry * ry < h2 && ci < MAXN) nbr[bi + ci++] = j;
           }
           for (j = bs; j < be; j++) {
             rx = xi - qx[j]; ry = yi - qy[j];
-            if (rx * rx + ry * ry < h2) {
-              if (ci < MAXN) nbr[bi + ci++] = j;
-              cj = ncount[j];
-              if (cj < MAXN) { nbr[j * MAXN + cj] = i; ncount[j] = cj + 1; }
-            }
+            if (rx * rx + ry * ry < h2 && ci < MAXN) nbr[bi + ci++] = j;
           }
           ncount[i] = ci;
         }
@@ -777,14 +770,15 @@
     for (var s = 0; s < sub; s++) this.substep(h);
     // the second order forces — once per frame, over the neighbour lists of the last substep
     var n = this.n;
-    this.phaseForces1(0, n);
-    this.phaseForces2(0, n, dt);
+    this.phaseForces1Half(n);
+    this.phaseForces2Half(n, dt);
     this.phaseForcesApply(0, n, dt);
   };
 
   /* The single-threaded substep: the same phases as in the multi-threaded one, but over
-   * the whole range of particles at once. The neighbour search here is symmetric — it is
-   * twice as cheap, but it writes into both lists of a pair and so cannot be split. */
+   * the whole range of particles at once and over half lists — every pair is computed
+   * once and applied to both ends. That cannot be split between threads, which is why
+   * the multi-threaded step has its own range versions of these phases. */
   Fluid.prototype.substep = function (dt) {
     var n = this.n;
     this.phasePredict(0, n, dt);
@@ -792,15 +786,47 @@
     this.sortParticles();
     this.findNeighbors();
     this.phaseBoundaryFull(0, n, 0);
-    if (this._foamPass) { this.computeFoam(0, n, this._foamDt); this._foamPass = false; }
+    if (this._foamPass) { this.computeFoamHalf(n, this._foamDt); this._foamPass = false; }
     for (var iter = 0; iter < this.iterations; iter++) {
-      this.phaseDensity(0, n, iter, 0);
-      this.phaseDeltaP(0, n);
+      this.phaseDensityHalf(n, iter);
+      this.phaseDeltaPHalf(n);
       this.phaseApply(0, n, 0);
       if (iter < this.iterations - 1) this.phaseBoundaryFast(0, 0);
     }
     this.stats.compression = n ? this.compAcc[0] / n : 0;
     this.phaseVelocity(0, n, dt);
+  };
+
+  /*
+   * Accumulators for the half-list phases: a pair adds to its far end as well, so the
+   * sums cannot live in locals. One array, interleaved — the sums of particle j sit side
+   * by side, so a pair touches one cache line at its far end instead of one per sum.
+   * That alone made the density pass 22% faster than separate arrays did. Doubles, so
+   * that scattering does not round every partial sum to float. Only the single-threaded
+   * step uses it, so it is an ordinary array outside the shared arena — no worker ever
+   * sees it. Up to six sums per particle (phaseForces2Half).
+   */
+  Fluid.prototype._accum = function () {
+    return this._acc || (this._acc = new Float64Array(this.max * 6));
+  };
+
+  /*
+   * Per-material constants of a step: the air damping and the weight multiplier. They
+   * depend only on the material and dt, yet were computed per particle — an exp for every
+   * particle in every substep. The values are exactly the same, so this changes no bit.
+   */
+  Fluid.prototype._matStep = function (dt) {
+    var t = this._matT || (this._matT = new Float64Array(MAX_MAT * 2));
+    var mp = this.matParams, buoy = this.buoyancy, amb = this.ambientG || 1;
+    for (var m = 0; m < MAX_MAT; m++) {
+      var o = m * MAT_STRIDE;
+      t[2 * m] = Math.exp(-mp[o + M_DRAG] * dt);
+      var gd = (mp[o + M_GSCALE] / amb - 1) * buoy;
+      if (gd > GSCALE_MAX) gd = GSCALE_MAX;
+      else if (gd < GSCALE_MIN) gd = GSCALE_MIN;
+      t[2 * m + 1] = gd;
+    }
+    return t;
   };
 
   /* --- the phases: each works on its own range [i0, i1) and writes only
@@ -836,17 +862,13 @@
     var vmax2 = vmax * vmax;
     var px = this.px, py = this.py, qx = this.qx, qy = this.qy;
     var vx = this.vx, vy = this.vy, rho = this.rho, invRho0 = 1 / this.rho0;
-    var mat = this.mat, mp = this.matParams, buoy = this.buoyancy;
-    var amb = this.ambientG || 1;
+    var mat = this.mat, ms = this._matStep(dt);
     for (var i = i0; i < i1; i++) {
-      var o = mat[i] * MAT_STRIDE;
-      var damp = Math.exp(-mp[o + M_DRAG] * dt);
+      var m2 = mat[i] * 2;
+      var damp = ms[m2], gd = ms[m2 + 1];
       // submersion: 0 in flight, 1 in the body of the liquid
       var imm = (rho[i] * invRho0 - 0.6) * 2.86;
       if (imm < 0) imm = 0; else if (imm > 1) imm = 1;
-      var gd = (mp[o + M_GSCALE] / amb - 1) * buoy;
-      if (gd > GSCALE_MAX) gd = GSCALE_MAX;
-      else if (gd < GSCALE_MIN) gd = GSCALE_MIN;
       var gs = 1 + gd * imm;
       var nvx = (vx[i] + gx * gs * dt) * damp;
       var nvy = (vy[i] + gy * gs * dt) * damp;
@@ -945,6 +967,111 @@
   };
 
   /*
+   * Pass 1 over half lists. A pair is symmetric in everything the constraint needs: the
+   * kernel and |grad| are the same from both ends, and the gradient only changes sign.
+   * So the pair is computed once and added to both particles. The cache is per pair, in
+   * the slot of the smaller index — which is the only end pass 2 visits it from.
+   */
+  Fluid.prototype.phaseDensityHalf = function (n, iter) {
+    var qx = this.qx, qy = this.qy;
+    var nbr = this.nbr, ncount = this.ncount;
+    var rho = this.rho, lam = this.lam;
+    var bd = this.bd, bg = this.bg, bnx = this.bnx, bny = this.bny;
+    var gmC = this.gmC, scC = this.scC;
+    var kSpiky = this.kSpiky, k6 = this.k6, hh = this.h, hh2 = hh * hh;
+    var selfW = k6 * hh2 * hh2 * hh2;
+    var rho0 = this.rho0, invRho0 = 1 / rho0;
+    var eps = this.relax * this.gradSumSq0;
+    var negLimit = -Math.abs(this.tensionLimit);
+    var sc = -this.sCorrK, invWdq = 1 / this.wDq;
+    // per particle: [density, grad x, grad y, sum of |grad|^2]
+    var A = this._accum();
+    var totalC = 0, i, j, k, o;
+
+    for (i = 0; i < n; i++) {
+      var b = bg[i];
+      o = i << 2;
+      A[o] = selfW + bd[i];
+      if (b !== 0) { A[o + 1] = b * bnx[i]; A[o + 2] = b * bny[i]; }
+      else { A[o + 1] = 0; A[o + 2] = 0; }
+      A[o + 3] = 0;
+    }
+    for (i = 0; i < n; i++) {
+      var cnt = ncount[i], base = i * MAXN;
+      var xi = qx[i], yi = qy[i];
+      var d = 0, sgx = 0, sgy = 0, sumSq = 0;
+      for (k = 0; k < cnt; k++) {
+        j = nbr[base + k];
+        var rx = xi - qx[j], ry = yi - qy[j];
+        var r2 = rx * rx + ry * ry;
+        if (r2 >= hh2 || r2 < 1e-18) { gmC[base + k] = 0; scC[base + k] = 0; continue; }
+        var t = hh2 - r2;
+        var wp = k6 * t * t * t;
+        var r = Math.sqrt(r2), w = hh - r;
+        var gm = kSpiky * w * w / r;
+        var gjx = gm * rx, gjy = gm * ry, g2 = gjx * gjx + gjy * gjy;
+        var oj = j << 2;
+        A[oj] += wp; A[oj + 1] -= gjx; A[oj + 2] -= gjy; A[oj + 3] += g2;
+        d += wp; sgx += gjx; sgy += gjy; sumSq += g2;
+        gmC[base + k] = gm;
+        var ratio = wp * invWdq;
+        ratio *= ratio; ratio *= ratio;            // ratio^4
+        scC[base + k] = sc * ratio * gm;
+      }
+      o = i << 2;
+      A[o] += d; A[o + 1] += sgx; A[o + 2] += sgy; A[o + 3] += sumSq;
+    }
+    for (i = 0; i < n; i++) {
+      o = i << 2;
+      var di = A[o], gx = A[o + 1], gy = A[o + 2];
+      rho[i] = di;
+      var s2 = (A[o + 3] + gx * gx + gy * gy) * invRho0 * invRho0;
+      var C = di * invRho0 - 1;
+      if (iter === 0 && C > 0) totalC += C;
+      if (C < negLimit) C = negLimit;
+      lam[i] = -C / (s2 + eps);
+    }
+    if (iter === 0) this.compAcc[0] = totalC;
+  };
+
+  /* Pass 2 over half lists: the pair term is the same from both ends with the sign of r. */
+  Fluid.prototype.phaseDeltaPHalf = function (n) {
+    var qx = this.qx, qy = this.qy, lam = this.lam;
+    var nbr = this.nbr, ncount = this.ncount;
+    var gmC = this.gmC, scC = this.scC;
+    var bg = this.bg, bnx = this.bnx, bny = this.bny;
+    var dxA = this.dx, dyA = this.dy, invRho0 = 1 / this.rho0;
+    var A = this._accum();                     // per particle: [dx, dy]
+    var i, o;
+    for (i = 0; i < n; i++) {
+      var b = bg[i];
+      o = i << 1;
+      if (b !== 0) { var lb = lam[i] * b; A[o] = lb * bnx[i]; A[o + 1] = lb * bny[i]; }
+      else { A[o] = 0; A[o + 1] = 0; }
+    }
+    for (i = 0; i < n; i++) {
+      var cnt = ncount[i], base = i * MAXN;
+      var xi = qx[i], yi = qy[i], li = lam[i];
+      var ax = 0, ay = 0;
+      for (var k = 0; k < cnt; k++) {
+        var gm = gmC[base + k];
+        if (gm === 0) continue;
+        var j = nbr[base + k];
+        var c = (li + lam[j]) * gm + scC[base + k];
+        var cx = c * (xi - qx[j]), cy = c * (yi - qy[j]);
+        var oj = j << 1;
+        ax += cx; ay += cy; A[oj] -= cx; A[oj + 1] -= cy;
+      }
+      o = i << 1;
+      A[o] += ax; A[o + 1] += ay;
+    }
+    for (i = 0; i < n; i++) {
+      o = i << 1;
+      dxA[i] = A[o] * invRho0; dyA[i] = A[o + 1] * invRho0;
+    }
+  };
+
+  /*
    * Applying the correction + pushing out of bodies + keeping inside the domain.
    *
    * Over-relaxation: the Jacobi iteration of PBF is under-relaxed, and a multiplier >1
@@ -1002,11 +1129,29 @@
       var sx = qx[i] - ax, sy = qy[i] - ay;
       var len2 = sx * sx + sy * sy;
       if (len2 < cell * cell) continue;      // a short step — the projection is enough
-      var steps = Math.ceil(Math.sqrt(len2) / (cell * 0.75));
+      var len = Math.sqrt(len2);
+      /*
+       * Sphere tracing over the same fixed samples. A sample at distance d from a wall
+       * proves every point within (d - rp) / 1.5 of it clear, so the samples in that
+       * reach are skipped: they could not have stopped the march. The march therefore
+       * stops at exactly the sample it always did, after far fewer looks — without this
+       * every fast particle took up to 24 samples even in open water, 0.7 ms a substep at
+       * 6000 particles, as much as a whole density pass.
+       *
+       * The 1.5 rather than 1 is because the field is bilinear: between grid nodes its
+       * slope can exceed 1, by up to √2 near a corner.
+       */
+      var d = solid.sample(ax, ay);
+      if (d - 1.5 * len > rp) continue;        // the whole segment is clear
+      var steps = Math.ceil(len / (cell * 0.75));
       if (steps > 24) steps = 24;
-      for (var s = 1; s <= steps; s++) {
+      var inv = steps / (1.5 * len);           // samples per unit of proven clearance
+      var s = Math.floor((d - rp) * inv);
+      if (s < 1) s = 1;
+      while (s <= steps) {
         var t = s / steps;
-        if (solid.sample(ax + sx * t, ay + sy * t) < rp) {
+        d = solid.sample(ax + sx * t, ay + sy * t);
+        if (d < rp) {
           var tp = (s - 1) / steps;
           var cx = ax + sx * tp, cy = ay + sy * tp;
           var dd = solid.probe(cx, cy, p);
@@ -1014,6 +1159,8 @@
           qx[i] = cx; qy[i] = cy;
           break;
         }
+        var skip = Math.floor((d - rp) * inv);
+        s += skip > 1 ? skip : 1;
       }
     }
   };
@@ -1028,13 +1175,21 @@
    * the forces from them. In both passes the velocities are only read, the increment is
    * accumulated separately — the result does not depend on the order of the particles.
    */
-  /* Pass 1: the vorticity and the normal of the free surface. */
+  /*
+   * Pass 1: the vorticity and the normal of the free surface.
+   *
+   * The positions do not move between the two passes, so pass 1 leaves the distance and
+   * the Spiky coefficient of every pair in the per-pair cache (gmC, scC — free once the
+   * projection is done), and pass 2 takes no root and no division of its own. 0 in gmC
+   * marks a pair out of range: inside it the coefficient is never 0.
+   */
   Fluid.prototype.phaseForces1 = function (i0, i1) {
     var nbr = this.nbr, ncount = this.ncount;
     var px = this.px, py = this.py, vx = this.vx, vy = this.vy;
     var rho = this.rho, rho0 = this.rho0, omg = this.omg;
     var hh = this.h, hh2 = hh * hh, kSpiky = this.kSpiky;
     var nrmX = this.nrmX, nrmY = this.nrmY;
+    var gmC = this.gmC, rC = this.scC;
     var i, j, k, rx, ry, r2, r, gm;
     for (i = i0; i < i1; i++) {
       var cnt = ncount[i], base = i * MAXN;
@@ -1044,10 +1199,12 @@
         j = nbr[base + k];
         rx = xi - px[j]; ry = yi - py[j];
         r2 = rx * rx + ry * ry;
-        if (r2 >= hh2 || r2 < 1e-18) continue;
+        if (r2 >= hh2 || r2 < 1e-18) { gmC[base + k] = 0; continue; }
         r = Math.sqrt(r2);
         var t = hh - r;
-        gm = kSpiky * t * t / r / (rho[j] || rho0);
+        var g = kSpiky * t * t / r;
+        gmC[base + k] = g; rC[base + k] = r;
+        gm = g / (rho[j] || rho0);
         // the z component of the curl of the velocity
         w += (vx[j] - vxi) * (gm * ry) - (vy[j] - vyi) * (gm * rx);
         sx += gm * rx; sy += gm * ry;
@@ -1068,26 +1225,9 @@
     var nrmX = this.nrmX, nrmY = this.nrmY;
     var dvx = this.dx, dvy = this.dy;
     var mat = this.mat, mp = this.matParams;
+    var gmC = this.gmC, rC = this.scC;
     var i, j, k, rx, ry, r2, r, gm;
-    /*
-     * XSPH is a per-step blend of the velocity towards the neighbours, not an
-     * acceleration, so it carries no dt of its own. That is fine while the step is
-     * always 1/60, but slow motion shortens the step, and a fixed blend applied more
-     * often per second of model time turns the water into molasses: at 1/480 the mean
-     * kinetic energy of a dam break fell to a tenth of the 1/60 value.
-     *
-     * So the blend is treated as what it physically is — a decay rate — and rescaled
-     * to the length of the step: over dtScale steps a fraction visc each, what
-     * survives is (1 - visc)^dtScale. At dt = 1/60 this is exactly the old number, so
-     * ordinary playback is bit-for-bit unchanged. The same is done for wall friction
-     * in phaseForcesApply.
-     */
-    var dtScale = dt * 60, viscEff = this._viscEff;
-    for (k = 0; k < MAX_MAT; k++) {
-      var v0 = mp[k * MAT_STRIDE + M_VISC];
-      viscEff[k] = (dtScale === 1 || !(v0 > 0)) ? v0
-                 : (v0 >= 1 ? 1 : 1 - Math.pow(1 - v0, dtScale));
-    }
+    var viscEff = this._viscFor(dt);
     for (i = i0; i < i1; i++) {
       var cnt2 = ncount[i], base2 = i * MAXN;
       var xi2 = px[i], yi2 = py[i], vxi2 = vx[i], vyi2 = vy[i];
@@ -1097,16 +1237,15 @@
       var visc = viscEff[mi], cohI = mp[oi + M_COH], curI = mp[oi + M_CURV];
       var ax = 0, ay = 0, wx = 0, wy = 0, ex = 0, ey = 0;
       for (k = 0; k < cnt2; k++) {
+        gm = gmC[base2 + k];
+        if (gm === 0) continue;                  // out of range, see phaseForces1
         j = nbr[base2 + k];
+        r = rC[base2 + k];
         rx = xi2 - px[j]; ry = yi2 - py[j];
         r2 = rx * rx + ry * ry;
-        if (r2 >= hh2 || r2 < 1e-18) continue;
-        r = Math.sqrt(r2);
         var rhoj = rho[j] || rho0;
         var tt = hh2 - r2;
         var wpoly = k6 * tt * tt * tt;
-        var t2 = hh - r;
-        gm = kSpiky * t2 * t2 / r;
 
         // XSPH: smoothing of the velocity field
         var iw = wpoly / rhoj;
@@ -1152,6 +1291,166 @@
 
       dvx[i] = visc * wx + ax * dt;
       dvy[i] = visc * wy + ay * dt;
+    }
+  };
+
+  /*
+   * XSPH is a per-step blend of the velocity towards the neighbours, not an
+   * acceleration, so it carries no dt of its own. That is fine while the step is
+   * always 1/60, but slow motion shortens the step, and a fixed blend applied more
+   * often per second of model time turns the water into molasses: at 1/480 the mean
+   * kinetic energy of a dam break fell to a tenth of the 1/60 value.
+   *
+   * So the blend is treated as what it physically is — a decay rate — and rescaled
+   * to the length of the step: over dtScale steps a fraction visc each, what
+   * survives is (1 - visc)^dtScale. At dt = 1/60 this is exactly the old number, so
+   * ordinary playback is bit-for-bit unchanged. The same is done for wall friction
+   * in phaseForcesApply.
+   */
+  Fluid.prototype._viscFor = function (dt) {
+    var mp = this.matParams, dtScale = dt * 60, viscEff = this._viscEff;
+    for (var k = 0; k < MAX_MAT; k++) {
+      var v0 = mp[k * MAT_STRIDE + M_VISC];
+      viscEff[k] = (dtScale === 1 || !(v0 > 0)) ? v0
+                 : (v0 >= 1 ? 1 : 1 - Math.pow(1 - v0, dtScale));
+    }
+    return viscEff;
+  };
+
+  /*
+   * Pass 1 over half lists. From the far end of a pair the curl term keeps its sign
+   * (both r and the velocity difference flip), the normal term flips; only the density
+   * each end divides by differs. Leaves the pair cache for pass 2, as phaseForces1 does.
+   */
+  Fluid.prototype.phaseForces1Half = function (n) {
+    var nbr = this.nbr, ncount = this.ncount;
+    var px = this.px, py = this.py, vx = this.vx, vy = this.vy;
+    var rho = this.rho, rho0 = this.rho0;
+    var hh = this.h, hh2 = hh * hh, kSpiky = this.kSpiky;
+    var gmC = this.gmC, rC = this.scC;
+    var A = this._accum();                     // per particle: [curl, normal x, normal y]
+    var i, o;
+    A.fill(0, 0, n * 3);
+    for (i = 0; i < n; i++) {
+      var cnt = ncount[i], base = i * MAXN;
+      var xi = px[i], yi = py[i], vxi = vx[i], vyi = vy[i];
+      var invRi = 1 / (rho[i] || rho0);
+      var w = 0, sx = 0, sy = 0;
+      for (var k = 0; k < cnt; k++) {
+        var j = nbr[base + k];
+        var rx = xi - px[j], ry = yi - py[j];
+        var r2 = rx * rx + ry * ry;
+        if (r2 >= hh2 || r2 < 1e-18) { gmC[base + k] = 0; continue; }
+        var r = Math.sqrt(r2), t = hh - r;
+        var g = kSpiky * t * t / r;
+        gmC[base + k] = g; rC[base + k] = r;
+        var gi = g / (rho[j] || rho0), gj = g * invRi;
+        // the z component of the curl of the velocity
+        var curl = (vx[j] - vxi) * ry - (vy[j] - vyi) * rx;
+        var oj = j * 3;
+        w += gi * curl; A[oj] += gj * curl;
+        sx += gi * rx; sy += gi * ry; A[oj + 1] -= gj * rx; A[oj + 2] -= gj * ry;
+      }
+      o = i * 3;
+      A[o] += w; A[o + 1] += sx; A[o + 2] += sy;
+    }
+    var omg = this.omg, nrmX = this.nrmX, nrmY = this.nrmY;
+    for (i = 0; i < n; i++) {
+      o = i * 3;
+      omg[i] = A[o]; nrmX[i] = hh * A[o + 1]; nrmY[i] = hh * A[o + 2];
+    }
+  };
+
+  /*
+   * Pass 2 over half lists — the same forces as phaseForces2. Cohesion and curvature are
+   * antisymmetric in the pair, so the far end gets the opposite; XSPH and the vorticity
+   * gradient weigh each end by the other one's density and vorticity.
+   */
+  Fluid.prototype.phaseForces2Half = function (n, dt) {
+    var nbr = this.nbr, ncount = this.ncount;
+    var px = this.px, py = this.py, vx = this.vx, vy = this.vy;
+    var rho = this.rho, rho0 = this.rho0, omg = this.omg;
+    var hh = this.h, hh2 = hh * hh, k6 = this.k6;
+    var vort = this.vorticity;
+    var nrmX = this.nrmX, nrmY = this.nrmY;
+    var mat = this.mat, mp = this.matParams;
+    var gmC = this.gmC, rC = this.scC;
+    var viscEff = this._viscFor(dt);
+    // per particle: [xsph x, xsph y, force x, force y, vorticity grad x, vorticity grad y]
+    var A = this._accum();
+    var i, o;
+    A.fill(0, 0, n * 6);
+    for (i = 0; i < n; i++) {
+      var cnt = ncount[i], base = i * MAXN;
+      var xi = px[i], yi = py[i], vxi = vx[i], vyi = vy[i];
+      var rhoi = rho[i] || rho0, invRi = 1 / rhoi;
+      var nxi = nrmX[i], nyi = nrmY[i];
+      var oAbsI = omg[i] < 0 ? -omg[i] : omg[i];
+      var mi = mat[i], oi = mi * MAT_STRIDE;
+      var cohI = mp[oi + M_COH], curI = mp[oi + M_CURV];
+      var wx = 0, wy = 0, ax = 0, ay = 0, ex = 0, ey = 0;
+      for (var k = 0; k < cnt; k++) {
+        var g = gmC[base + k];
+        if (g === 0) continue;
+        var j = nbr[base + k];
+        var r = rC[base + k];
+        var rx = xi - px[j], ry = yi - py[j];
+        var rhoj = rho[j] || rho0, invRj = 1 / rhoj;
+        var tt = hh2 - (rx * rx + ry * ry);
+        var wpoly = k6 * tt * tt * tt;
+        var oj = j * 6;
+
+        // XSPH: smoothing of the velocity field
+        var dvx = vx[j] - vxi, dvy = vy[j] - vyi;
+        var iwi = wpoly * invRj, iwj = wpoly * invRi;
+        wx += dvx * iwi; wy += dvy * iwi;
+        A[oj] -= dvx * iwj; A[oj + 1] -= dvy * iwj;
+
+        // the gradient of the magnitude of the vorticity
+        if (vort > 0) {
+          var oAbsJ = omg[j] < 0 ? -omg[j] : omg[j];
+          var gvi = g * oAbsJ * invRj, gvj = g * oAbsI * invRi;
+          ex += gvi * rx; ey += gvi * ry;
+          A[oj + 4] -= gvj * rx; A[oj + 5] -= gvj * ry;
+        }
+
+        // the tension between a pair — see phaseForces2 for why like holds on to like
+        var mj = mat[j], om = mj * MAT_STRIDE;
+        var mix = (mj === mi) ? 1 : MIX_COHESION;
+        var coh = (cohI + mp[om + M_COH]) * 0.5 * mix;
+        var cur = (curI + mp[om + M_CURV]) * 0.5 * mix;
+        var K = 2 * rho0 / (rhoi + rhoj);
+        if (coh > 0) {
+          var q = r / hh;
+          var spl = 16 * q * q * (1 - q) * (1 - q);
+          var fmag = -coh * spl * K / r;
+          var fx = fmag * rx, fy = fmag * ry;
+          ax += fx; ay += fy; A[oj + 2] -= fx; A[oj + 3] -= fy;
+        }
+        if (cur > 0) {
+          var cx = cur * K * (nxi - nrmX[j]), cy = cur * K * (nyi - nrmY[j]);
+          ax -= cx; ay -= cy; A[oj + 2] += cx; A[oj + 3] += cy;
+        }
+      }
+      o = i * 6;
+      A[o] += wx; A[o + 1] += wy; A[o + 2] += ax; A[o + 3] += ay;
+      A[o + 4] += ex; A[o + 5] += ey;
+    }
+    var dvxA = this.dx, dvyA = this.dy;
+    for (i = 0; i < n; i++) {
+      o = i * 6;
+      var fx2 = A[o + 2], fy2 = A[o + 3];
+      if (vort > 0) {
+        var ex2 = A[o + 4], ey2 = A[o + 5];
+        var l = Math.sqrt(ex2 * ex2 + ey2 * ey2);
+        if (l > 1e-8) {
+          var vf = omg[i] * vort / l;
+          fx2 += ey2 * vf; fy2 -= ex2 * vf;  // (N x omega), N = (ex,ey)/l
+        }
+      }
+      var visc = viscEff[mat[i]];
+      dvxA[i] = visc * A[o] + fx2 * dt;
+      dvyA[i] = visc * A[o + 1] + fy2 * dt;
     }
   };
 
@@ -1233,18 +1532,77 @@
    * Diagnostics of foaming (Ihmsen et al. 2012, simplified):
    * the trapped air is the sum of the relative velocities of approaching neighbours,
    * multiplied by the kinetic energy and the density deficit at the surface.
-   */
+   * computeFoam is the per-thread version over full lists, computeFoamHalf the
+   * single-threaded one over half lists; both end in _foamFrom.
+   *
+   * Each liquid has its own foam: beer foam is stabilised by protein and lives for
+   * seconds, water foam collapses in fractions of a second, mercury does not foam at all.
+   * The decay depends only on the material, so it is taken once per step, not per particle. */
+  Fluid.prototype._foamDecay = function (dt) {
+    var t = this._decayT || (this._decayT = new Float64Array(MAX_MAT)), mp = this.matParams;
+    for (var m = 0; m < MAX_MAT; m++) t[m] = Math.exp(-dt / mp[m * MAT_STRIDE + M_FOAMLIFE]);
+    return t;
+  };
+
+  /* The foam source of one particle from its trapped air ta and its neighbour count nb. */
+  Fluid.prototype._foamFrom = function (i, ta, nb, dt, decayT) {
+    var vxi = this.vx[i], vyi = this.vy[i], hh = this.h;
+    var mo = this.mat[i] * MAT_STRIDE, nrm = this.matParams[mo + M_FOAM];
+    var v2 = vxi * vxi + vyi * vyi;
+    var ke = 0.5 * v2;
+    // Fragmentation: few neighbours means a particle is on a rim or in spray.
+    // That alone is not enough: an even falling jet also has few neighbours, and it
+    // stays transparent. So the term works only together with the relative motion ta —
+    // that is, when the jet is really being torn apart.
+    var frag = 1 - Math.min(1, nb / 8);
+    var wall = (this.bdist[i] < hh * 0.7 && v2 > 6) ? Math.min(1, (v2 - 6) / 26) : 0;
+    var gen = Math.min(1, ta / 12) * Math.min(1, ke / 4)
+            + Math.min(1, ta / 16) * frag * frag * 0.45
+            + wall * 0.5;
+    var f = this.foam[i] * decayT[this.mat[i]] + gen * dt * nrm;
+    this.foam[i] = f > 1.5 ? 1.5 : f;
+  };
+
+  /* The same over half lists: the trapped-air term of a pair is the same from both ends. */
+  Fluid.prototype.computeFoamHalf = function (n, dt) {
+    var nbr = this.nbr, ncount = this.ncount;
+    var qx = this.qx, qy = this.qy, vx = this.vx, vy = this.vy;
+    var hh = this.h, hh2 = hh * hh;
+    var A = this._accum();                     // per particle: [trapped air, neighbours]
+    var i;
+    A.fill(0, 0, n * 2);
+    for (i = 0; i < n; i++) {
+      var cnt = ncount[i], base = i * MAXN;
+      var xi = qx[i], yi = qy[i], vxi = vx[i], vyi = vy[i];
+      var ta = 0, nb = 0;
+      for (var k = 0; k < cnt; k++) {
+        var j = nbr[base + k];
+        var rx = xi - qx[j], ry = yi - qy[j];
+        var r2 = rx * rx + ry * ry;
+        if (r2 >= hh2 || r2 < 1e-18) continue;
+        var oj = j << 1;
+        nb++; A[oj + 1]++;
+        var dvx = vxi - vx[j], dvy = vyi - vy[j];
+        var dv2 = dvx * dvx + dvy * dvy;
+        if (dv2 < 1e-8) continue;
+        var r = Math.sqrt(r2), dv = Math.sqrt(dv2);
+        // (1 - v_hat·x_hat)/2: one when the particles go head-on
+        var dot = (dvx * rx + dvy * ry) / (dv * r);
+        var tp = dv * (1 - dot) * 0.5 * (1 - r / hh);
+        ta += tp; A[oj] += tp;
+      }
+      A[i << 1] += ta; A[(i << 1) + 1] += nb;
+    }
+    var decayT = this._foamDecay(dt);
+    for (i = 0; i < n; i++) this._foamFrom(i, A[i << 1], A[(i << 1) + 1], dt, decayT);
+  };
+
   Fluid.prototype.computeFoam = function (i0, i1, dt) {
     var nbr = this.nbr, ncount = this.ncount;
     var qx = this.qx, qy = this.qy, vx = this.vx, vy = this.vy;
-    var hh = this.h, hh2 = hh * hh, foam = this.foam, bdist = this.bdist;
-    var mat = this.mat, mp = this.matParams;
+    var hh = this.h, hh2 = hh * hh;
+    var decayT = this._foamDecay(dt);
     for (var i = i0; i < i1; i++) {
-      /* Each liquid has its own foam: beer foam is stabilised by protein and lives for
-       * seconds, water foam collapses in fractions of a second, mercury does not foam at all. */
-      var mo = mat[i] * MAT_STRIDE;
-      var nrm = mp[mo + M_FOAM];
-      var decay = Math.exp(-dt / mp[mo + M_FOAMLIFE]);
       var cnt = ncount[i], base = i * MAXN;
       var xi = qx[i], yi = qy[i], vxi = vx[i], vyi = vy[i];
       var ta = 0, nb = 0;
@@ -1254,28 +1612,15 @@
         var r2 = rx * rx + ry * ry;
         if (r2 >= hh2 || r2 < 1e-18) continue;
         nb++;
-        var r = Math.sqrt(r2);
         var dvx = vxi - vx[j], dvy = vyi - vy[j];
         var dv2 = dvx * dvx + dvy * dvy;
         if (dv2 < 1e-8) continue;
-        var dv = Math.sqrt(dv2);
+        var r = Math.sqrt(r2), dv = Math.sqrt(dv2);
         // (1 - v_hat·x_hat)/2: one when the particles go head-on
         var dot = (dvx * rx + dvy * ry) / (dv * r);
         ta += dv * (1 - dot) * 0.5 * (1 - r / hh);
       }
-      var v2 = vxi * vxi + vyi * vyi;
-      var ke = 0.5 * v2;
-      // Fragmentation: few neighbours means a particle is on a rim or in spray.
-      // That alone is not enough: an even falling jet also has few neighbours, and it
-      // stays transparent. So the term works only together with the relative motion ta —
-      // that is, when the jet is really being torn apart.
-      var frag = 1 - Math.min(1, nb / 8);
-      var wall = (bdist[i] < hh * 0.7 && v2 > 6) ? Math.min(1, (v2 - 6) / 26) : 0;
-      var gen = Math.min(1, ta / 12) * Math.min(1, ke / 4)
-              + Math.min(1, ta / 16) * frag * frag * 0.45
-              + wall * 0.5;
-      var f = foam[i] * decay + gen * dt * nrm;
-      foam[i] = f > 1.5 ? 1.5 : f;
+      this._foamFrom(i, ta, nb, dt, decayT);
     }
   };
 

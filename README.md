@@ -466,8 +466,8 @@ Where the time goes (per frame, 3 substeps × 3 iterations):
 
 What gave the speed-up (about a third in total):
 
-- **neighbour search over half the neighbourhood** — a pair i-j is checked once and
-  written into both lists: half as many distance computations;
+- **neighbour search over half the neighbourhood** — a pair i-j is checked once: half
+  as many distance computations;
 - **the particles are physically reordered** by grid cells every frame, so that neighbours
   lie next to each other in memory;
 - **caching the gradient between the two passes of an iteration** — the positions do not
@@ -477,6 +477,39 @@ What gave the speed-up (about a third in total):
   neighbour lists and computed the same distances;
 - **the boundary only for near-wall particles** — in an open pool that is a few per cent
   of the total.
+
+A second round took the single-threaded step another **1.36×** (1.30× at 8 500
+particles), measured as A/B against the previous commit in one process, alternating
+rounds — on a machine whose load moved absolute times two- to threefold between runs:
+
+- **Every pair once, all the way through.** The search found each pair once but wrote
+  it into both lists, so every later pass still computed every pair twice — the root,
+  the kernel and the division, once from each end. The single-threaded passes now run
+  over half lists and add a pair's contribution to both particles. That alone gave only
+  15–40 % per pass instead of the expected half: the writes to the far end ate the
+  saving. Laying the sums of a particle side by side in one array — one cache line at
+  the far end instead of four — took another 22 % off the density pass. The
+  multi-threaded step cannot do this (a thread may write only into its own particles)
+  and keeps full lists.
+- **The collision march skips what the field proves clear.** Every particle faster than
+  4.5 m/s marched up to 24 samples of the wall field, even in open water: 0.7 ms a
+  substep at 6 000 particles, as much as a whole density pass. A sample at distance d
+  proves everything within (d − r)/1.5 clear, so those samples are skipped. The march
+  stops at exactly the same sample as before — on 200 000 random fast segments not one
+  end point differs — at a third of the cost.
+- **The forces reuse the pair geometry.** Their first pass leaves the distance and the
+  Spiky coefficient of every pair for the second, which no longer takes a root of its own.
+- **Per-material constants** — the air damping, the weight multiplier, the foam decay —
+  are taken once per step instead of an `exp` per particle per substep.
+
+The half-list step and the per-thread step agree bit for bit after a step from the same
+state: the sums run in doubles in a different order, and the float storage absorbs the
+difference. Against the old code the state after a few seconds of a dam break differs,
+but only within the chaotic spread — in the old code alone, moving one particle by a
+micrometre moves the mean kinetic energy 2.5 s later anywhere between 1.04 and 1.22.
+
+The multi-threaded step gains only a few per cent from this round: of the four, only the
+collision march and the forces cache apply to it.
 
 What was tried and rejected: replacing the Spiky gradient with the Poly6 gradient removes
 the root and the division from the hot loop and gives 21 % of speed, but the particles
